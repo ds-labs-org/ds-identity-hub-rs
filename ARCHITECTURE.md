@@ -1466,6 +1466,14 @@ Simplified or not implemented:
 
 ## DCP TCK conformance snapshot
 
+**Profile and known gap (2026-12-24): the 54/54 below is for the VC 1.1 profile
+only.** The kit's December 2026 images issue VC Data Model 2.0 credentials by
+default (`vc20-bssl/jwt`), which this Credential Service does not support: with
+that default, 19 of the 54 cases fail. `tests/dcp.tck.properties` therefore sets
+`dataspacetck.credential.profile=vc11-sl2021/jwt`, with which the same images
+pass 54/54. VC 2.0 support is missing, not waived: when it is added, the kit
+should run once with each profile.
+
 **Run against a real, locally running `eclipsedataspacetck/dcp-tck-runtime:latest`
 container — 2026-09-20, final result: full conformance, 54/54.** Eight
 changes today, in order: real per-request authorization added to the
