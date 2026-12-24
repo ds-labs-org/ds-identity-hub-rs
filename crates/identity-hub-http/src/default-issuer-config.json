@@ -1,0 +1,20 @@
+{
+  "attestations": [
+    { "id": "holder", "attestationType": "holder" },
+    {
+      "id": "membership",
+      "attestationType": "static",
+      "configuration": { "claims": { "status": "Active" } }
+    }
+  ],
+  "credentialDefinitions": [
+    {
+      "id": "membership-credential",
+      "credentialType": "MembershipCredential",
+      "attestations": ["membership"],
+      "mappings": [
+        { "input": "status", "output": "credentialSubject.membership.status", "required": true }
+      ]
+    }
+  ]
+}

@@ -6,6 +6,7 @@ use identity_hub_core::scope::DEFAULT_SCOPE_PATTERN;
 use identity_hub_http::config::{
     DEFAULT_ADMIN_BIND, DEFAULT_PARTICIPANT_CONTEXT_ID, HolderApproval, Mode,
 };
+use identity_hub_http::issuer_config::IssuerConfig;
 use identity_hub_http::{Config, build_admin, build_with_keys, serve};
 
 /// ds-identity-hub-rs: a from-scratch Rust DCP Identity Hub bootstrap. Boots
@@ -142,6 +143,12 @@ struct CommonArgs {
     /// creates a pending holder whose requests wait for an operator.
     #[arg(long, value_enum, default_value_t = HolderApproval::Auto)]
     holder_approval: HolderApproval,
+    /// JSON file of the credentials to issue: the attestations, and per
+    /// credential type its validity and how its claims are filled
+    /// (issuer-service only; see README.md). Unset issues a
+    /// MembershipCredential.
+    #[arg(long, env = "IDENTITY_HUB_ISSUER_CONFIG")]
+    issuer_config: Option<std::path::PathBuf>,
     #[cfg(feature = "vault-oxnative")]
     #[command(flatten)]
     vault: VaultArgs,
@@ -190,6 +197,15 @@ impl CommonArgs {
                     .unwrap_or_else(|e| panic!("reading --extra-root-cert {}: {e}", path.display()))
             })
             .collect();
+        let issuer = self.issuer_config.map_or_else(IssuerConfig::default, |path| {
+            std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|json| IssuerConfig::parse(&json))
+                .unwrap_or_else(|e| {
+                    tracing::error!(error = %e, path = %path.display(), "cannot use --issuer-config");
+                    std::process::exit(1)
+                })
+        });
         let did_host = self
             .did_host
             .unwrap_or_else(|| format!("localhost:{}", self.bind.port()));
@@ -221,6 +237,7 @@ impl CommonArgs {
             admin_token: self.admin_token.filter(|t| !t.is_empty()),
             participant_context_id: self.participant_context_id,
             holder_approval: self.holder_approval,
+            issuer,
         }
     }
 }

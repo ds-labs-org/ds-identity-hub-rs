@@ -43,6 +43,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use identity_hub_core::identity::ServiceIdentity;
 use identity_hub_http::AppState;
 use identity_hub_http::config::{Config, HolderApproval, Mode};
+use identity_hub_http::issuer_config::IssuerConfig;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -81,6 +82,14 @@ async fn spawn_hub(approval: HolderApproval) -> Hub {
 }
 
 async fn spawn_hub_with(approval: HolderApproval, participant_context_id: &str) -> Hub {
+    spawn_configured_hub(approval, participant_context_id, IssuerConfig::default()).await
+}
+
+async fn spawn_configured_hub(
+    approval: HolderApproval,
+    participant_context_id: &str,
+    issuer: IssuerConfig,
+) -> Hub {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind an ephemeral port for the public API");
@@ -93,6 +102,7 @@ async fn spawn_hub_with(approval: HolderApproval, participant_context_id: &str) 
     config.admin_token = Some(ADMIN_TOKEN.to_string());
     config.participant_context_id = participant_context_id.to_string();
     config.holder_approval = approval;
+    config.issuer = issuer;
     let (state, router) = identity_hub_http::build(config);
     let admin_router =
         identity_hub_http::build_admin(&state).expect("admin router is built when a token is set");
@@ -491,7 +501,7 @@ async fn credential_definitions_crud() {
     assert_eq!(seeded["credentialType"], json!("MembershipCredential"));
     assert_eq!(seeded["format"], json!("VC1_0_JWT"));
     assert_eq!(seeded["validity"], json!(3600));
-    assert_eq!(seeded["mappings"], json!([]));
+    assert_eq!(seeded["attestations"], json!(["membership"]));
     assert!(seeded["createdAt"].as_u64().is_some());
 
     let (status, created) = hub
@@ -629,7 +639,7 @@ async fn metadata_and_credential_requests_follow_the_catalog() {
     let (status, _) = hub
         .post(
             "/credentialdefinitions",
-            json!({"id": "dataprocessor", "credentialType": "DataProcessorCredential"}),
+            with_a_claim("dataprocessor", "DataProcessorCredential"),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1269,6 +1279,130 @@ async fn issued_credentials_carry_their_issuance_and_expiration_dates() {
     }
 }
 
+/// A definition whose credentials can be issued to anyone.
+fn with_a_claim(id: &str, credential_type: &str) -> Value {
+    json!({
+        "id": id, "credentialType": credential_type, "attestations": ["membership"],
+        "mappings": [{"input": "status", "output": "credentialSubject.status"}]
+    })
+}
+
+/// Two credential types drawing on the same attestations, each with its own
+/// claims and validity.
+fn two_types() -> IssuerConfig {
+    let file = json!({
+        "attestations": [
+            {"id": "holder", "attestationType": "holder"},
+            {"id": "space", "attestationType": "static",
+             "configuration": {"claims": {"space": "Acme Space"}}}
+        ],
+        "credentialDefinitions": [
+            {"id": "member", "credentialType": "MemberCredential", "validity": 60,
+             "attestations": ["space"],
+             "mappings": [{"input": "space", "output": "credentialSubject.memberOf"}]},
+            {"id": "company", "credentialType": "CompanyCredential", "validity": 120,
+             "attestations": ["holder", "space"],
+             "mappings": [
+                {"input": "lei", "output": "credentialSubject.company.lei", "required": true},
+                {"input": "country", "output": "credentialSubject.company.country"}
+             ]}
+        ]
+    });
+    IssuerConfig::parse(&file.to_string()).unwrap()
+}
+
+#[tokio::test]
+async fn each_configured_type_is_issued_with_its_own_claims() {
+    let hub = spawn_configured_hub(HolderApproval::Auto, "issuer", two_types()).await;
+    let holder = FakeHolder::spawn("holder").await;
+    let (status, body) = hub
+        .post(
+            "/holders",
+            json!({"did": holder.did(), "properties": {"lei": "LEI1", "country": "FR", "note": "private"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let response = hub
+        .request_credentials(&holder, "pid-1", &["member", "company"])
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    hub.wait_for_process_state(&Hub::process_id(&response), "DELIVERED")
+        .await;
+    let delivery = &holder.deliveries()[0];
+    let expected = [
+        (
+            "MemberCredential",
+            60,
+            json!({"id": holder.did(), "memberOf": "Acme Space"}),
+        ),
+        (
+            "CompanyCredential",
+            120,
+            json!({"id": holder.did(), "company": {"lei": "LEI1", "country": "FR"}}),
+        ),
+    ];
+    for (at, (ty, validity, subject)) in expected.into_iter().enumerate() {
+        let vc = jws_payload(delivery["credentials"][at]["payload"].as_str().unwrap());
+        assert_eq!(vc["vc"]["type"], json!(["VerifiableCredential", ty]));
+        assert_eq!(vc["vc"]["credentialSubject"], subject);
+        let lasts = vc["exp"].as_u64().unwrap() - vc["iat"].as_u64().unwrap();
+        assert_eq!(lasts, validity);
+    }
+}
+
+/// Nothing is delivered, not even the type the holder does qualify for, and
+/// the operator can see why.
+#[tokio::test]
+async fn a_credential_is_not_issued_without_a_required_value() {
+    let hub = spawn_configured_hub(HolderApproval::Auto, "issuer", two_types()).await;
+    let holder = FakeHolder::spawn("holder").await;
+    let response = hub
+        .request_credentials(&holder, "pid-1", &["member", "company"])
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let process = hub
+        .wait_for_process_state(&Hub::process_id(&response), "ERRORED")
+        .await;
+    let detail = process["errorDetail"].as_str().unwrap();
+    assert!(detail.contains("'lei'"), "{detail}");
+    assert!(holder.deliveries().is_empty());
+}
+
+/// Over OID4VCI too, claims included.
+#[tokio::test]
+async fn oid4vci_issues_the_configured_claims_or_nothing() {
+    let hub = spawn_hub(HolderApproval::Auto).await;
+    let wallet = FakeHolder::spawn("wallet").await;
+    let response = redeem_oid4vci(&hub, &wallet).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    let vc = jws_payload(body["credentials"][0]["credential"].as_str().unwrap());
+    let subject = &vc["vc"]["credentialSubject"];
+    assert_eq!(subject["membership"], json!({"status": "Active"}), "{vc}");
+
+    // A definition an operator made without mappings has nothing to say.
+    let bare = json!({"id": "membership-credential", "credentialType": "MembershipCredential"});
+    let (status, body) = hub.put("/credentialdefinitions", bare).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response = redeem_oid4vci(&hub, &wallet).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], json!("credential_request_denied"), "{body}");
+}
+
+#[tokio::test]
+async fn a_definition_with_an_unknown_attestation_or_a_reserved_output_is_refused() {
+    let hub = spawn_hub(HolderApproval::Auto).await;
+    let id = json!([{"input": "a", "output": "credentialSubject.id"}]);
+    for wrong in [
+        json!({"id": "d", "credentialType": "T", "attestations": ["nope"]}),
+        json!({"id": "d", "credentialType": "T", "attestations": ["holder"], "mappings": id}),
+    ] {
+        let (status, body) = hub.post("/credentialdefinitions", wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn auto_approval_delivers_immediately() {
     let hub = spawn_hub(HolderApproval::Auto).await;
@@ -1376,8 +1510,8 @@ fn urlencode(value: &str) -> String {
 }
 
 fn decode_list(encoded: &str) -> Vec<u8> {
-    assert!(!encoded.contains('='), "base64url without padding");
-    let gzipped = URL_SAFE_NO_PAD.decode(encoded).expect("base64url");
+    // StatusList2021 says base64, which EDC takes to the letter.
+    let gzipped = STANDARD.decode(encoded).expect("base64, not base64url");
     let mut bytes = Vec::new();
     flate2::read::GzDecoder::new(&gzipped[..])
         .read_to_end(&mut bytes)
@@ -1450,10 +1584,7 @@ async fn credential_requests_are_capped_at_sixteen_distinct_ids() {
     let ids: Vec<String> = (0..17).map(|i| format!("def-{i}")).collect();
     for id in &ids {
         let (status, _) = hub
-            .post(
-                "/credentialdefinitions",
-                json!({"id": id, "credentialType": "SomeCredential"}),
-            )
+            .post("/credentialdefinitions", with_a_claim(id, "SomeCredential"))
             .await;
         assert_eq!(status, StatusCode::CREATED);
     }

@@ -362,6 +362,8 @@ impl AppState {
             .clone()
             .map(RegistryTrust::new);
 
+        let definitions = DefinitionCatalog::configured(&config.issuer, dcp_core::now_secs());
+
         Ok(Self {
             config,
             identity,
@@ -370,7 +372,7 @@ impl AppState {
             store: InMemoryCredentialStore::new(),
             requests: Mutex::new(RequestTable::new(MAX_TRACKED_REQUESTS)),
             delivery_semaphore: tokio::sync::Semaphore::new(MAX_IN_FLIGHT_DELIVERIES),
-            definitions: Mutex::new(DefinitionCatalog::seeded(dcp_core::now_secs())),
+            definitions: Mutex::new(definitions),
             holders: Mutex::new(HolderRegistry::default()),
             issued: Mutex::new(IssuedCredentials::default()),
             http,

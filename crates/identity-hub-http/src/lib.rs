@@ -7,6 +7,7 @@ pub mod auth;
 pub mod config;
 mod handlers;
 pub mod issuer;
+pub mod issuer_config;
 pub mod oid4vci;
 pub mod outbound;
 pub mod registry_trust;

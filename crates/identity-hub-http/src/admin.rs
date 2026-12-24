@@ -272,7 +272,7 @@ async fn create_definition(State(state): State<Arc<AppState>>, body: Bytes) -> R
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    let definition = match input.into_definition(now_secs()) {
+    let definition = match input.into_definition(&state.config.issuer.attestations, now_secs()) {
         Ok(definition) => definition,
         Err(err) => return err.into_response(),
     };
@@ -288,7 +288,7 @@ async fn update_definition(State(state): State<Arc<AppState>>, body: Bytes) -> R
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    let definition = match input.into_definition(now_secs()) {
+    let definition = match input.into_definition(&state.config.issuer.attestations, now_secs()) {
         Ok(definition) => definition,
         Err(err) => return err.into_response(),
     };
