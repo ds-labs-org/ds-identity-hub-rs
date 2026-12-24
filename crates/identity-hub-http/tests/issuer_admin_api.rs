@@ -622,7 +622,7 @@ async fn credential_definition_validation() {
         ),
         (
             "unsupported format",
-            json!({"id": "x", "credentialType": "X", "format": "VC2_0_JOSE"}),
+            json!({"id": "x", "credentialType": "X", "format": "VC2_0_COSE"}),
         ),
     ] {
         let (status, error) = hub.post("/credentialdefinitions", body).await;
@@ -667,7 +667,7 @@ async fn metadata_and_credential_requests_follow_the_catalog() {
         dataprocessor["credentialType"],
         json!("DataProcessorCredential")
     );
-    assert_eq!(dataprocessor["profile"], json!("vc10-sl2021/jwt"));
+    assert_eq!(dataprocessor["profile"], json!("vc11-sl2021/jwt"));
     assert_eq!(dataprocessor["bindingMethods"], json!(["did:web"]));
 
     let response = hub
