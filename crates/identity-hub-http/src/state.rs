@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use identity_hub_core::identity::ServiceIdentity;
+use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
 use identity_hub_core::scope::ScopeMatcher;
 use identity_hub_core::store::InMemoryCredentialStore;
 use identity_hub_core::sts::StsConfig;
@@ -273,10 +274,17 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// State whose identities have new keys, lost with the process.
     pub fn new(config: Config) -> Self {
-        let identity = ServiceIdentity::new(&config.did_host, config.mode.did_path_segment());
+        Self::with_keys(config, &EphemeralKeys).expect("ephemeral keys never fail")
+    }
+
+    /// State whose identities sign with the keys `keys` holds for them.
+    pub fn with_keys(config: Config, keys: &dyn KeyStore) -> Result<Self, KeyStoreError> {
+        let identity =
+            ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), keys)?;
         let sts_party_host = format!("127.0.0.1:{}", config.bind_addr.port());
-        let sts_party = ServiceIdentity::new(&sts_party_host, "sts-party");
+        let sts_party = ServiceIdentity::with_keys(&sts_party_host, "sts-party", keys)?;
         let scope_matcher = ScopeMatcher::new(&config.scope_pattern)
             .expect("configured scope pattern is a valid regex");
         let sts_config = StsConfig::new(
@@ -363,7 +371,7 @@ impl AppState {
             .clone()
             .map(RegistryTrust::new);
 
-        Self {
+        Ok(Self {
             config,
             identity,
             sts_party,
@@ -381,7 +389,7 @@ impl AppState {
             registry_trust,
             seen_jti: Mutex::new(SeenJtiCache::new(MAX_SEEN_JTI)),
             oid4vci: crate::oid4vci::IssuerState::default(),
-        }
+        })
     }
 
     pub fn mode(&self) -> Mode {

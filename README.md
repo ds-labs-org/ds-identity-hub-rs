@@ -113,6 +113,24 @@ in the registry reaches the hub within about a quarter of the registry's
 snapshot TTL. Without a snapshot that verifies and has not expired, nobody
 is trusted; a failed refresh keeps the cached snapshot until it expires.
 
+### Persistent identity keys
+
+By default the hub's keys are new at each start. The `vault-oxnative` Cargo
+feature, off by default, keeps them in an encrypted directory:
+
+```sh
+cargo build --release -p identity-hub-http --features vault-oxnative
+(umask 077; head -c 32 /dev/urandom > /etc/identity-hub/vault.key)   # once
+identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
+  --vault-key-file /etc/identity-hub/vault.key ...
+```
+
+(or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
+per running hub. Back up the vault and the key file separately: together they
+give the private keys, and without the key file the identities are lost. The
+issuer's revocation list is not persisted yet: after a restart, a revoked
+credential is valid again until it expires.
+
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for exactly what's implemented,
 simplified, or out of scope, and for a real, date-stamped conformance run
 against the official

@@ -18,6 +18,7 @@ identity-hub-contreforts = { path = "../identity-hub-contreforts" }
 contreforts-core = { path = "../../vendor/contreforts-core" }
 ds-dcp-core-rs = { workspace = true }
 trusted-issuers-core = { workspace = true, optional = true }
+identity-hub-vault-oxnative = { path = "../identity-hub-vault-oxnative", optional = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
@@ -40,6 +41,10 @@ chrono = { workspace = true }
 # without it the binary has no registry flags and does not depend on
 # trusted-issuers-core.
 trusted-issuers-registry = ["dep:trusted-issuers-core"]
+# Identity keys kept across restarts in an encrypted oxnative vault
+# (`--vault-path`, `--vault-key-file`). Off by default: without it the binary
+# has no vault flags, and its keys are new at each start.
+vault-oxnative = ["dep:identity-hub-vault-oxnative"]
 
 [dev-dependencies]
 # Runs the real `eclipsedataspacetck/dcp-tck-runtime` container in
@@ -47,6 +52,7 @@ trusted-issuers-registry = ["dep:trusted-issuers-core"]
 # ds-sql-dps-rs/dataplane/tests/dps_tck.rs.
 testcontainers = "0.26"
 futures = "0.3"
+tempfile = "3"
 regex = { workspace = true }
 p256 = { workspace = true }
 sha2 = "0.10"

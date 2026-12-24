@@ -11,6 +11,7 @@
 //! and leaves out of scope.
 
 pub mod identity;
+pub mod keys;
 pub mod messages;
 pub mod oid4vci;
 pub mod scope;

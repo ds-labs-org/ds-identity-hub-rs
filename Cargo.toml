@@ -5,6 +5,7 @@ members = [
     "crates/identity-hub-http",
     "crates/identity-hub-graph",
     "crates/identity-hub-contreforts",
+    "crates/identity-hub-vault-oxnative",
     "vendor/contreforts-core",
 ]
 
