@@ -364,6 +364,15 @@ mod tests {
     }
 
     #[test]
+    fn the_example_is_valid() {
+        let example = include_str!("../../../examples/issuer-config.json");
+        assert_eq!(
+            IssuerConfig::parse(example).unwrap().definitions(0).len(),
+            2
+        );
+    }
+
+    #[test]
     fn the_default_issues_a_membership_credential_with_a_claim() {
         let config = IssuerConfig::default();
         let definitions = config.definitions(7);

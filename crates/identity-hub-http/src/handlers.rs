@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use dcp_core::{now_secs, service_endpoint_url, sign_jws};
@@ -841,6 +841,21 @@ async fn try_deliver_issued_credential(
     job: DeliveryJob,
 ) -> Result<Vec<IssuedCredential>, String> {
     let holder_did = job.holder_did.as_str();
+    // What each credential will say, before anything is sent: a holder gets
+    // all it asked for or nothing.
+    let subjects: Vec<Map<String, Value>> = {
+        let holders = state.holders.lock().expect("holders lock poisoned");
+        let holder = holders
+            .get(&job.holder_id)
+            .ok_or("the holder's record no longer exists")?;
+        job.definitions
+            .iter()
+            .map(|definition| {
+                let attestations = &state.config.issuer.attestations;
+                attestations.subject_claims(definition, holder)
+            })
+            .collect::<Result<_, _>>()?
+    };
     // 2026-09-20 independent security audit, Finding 5 (HIGH): the holder's
     // own DID is a value this service was itself asked to resolve as part
     // of the Credential Request flow, but resolving it is still an
@@ -863,7 +878,7 @@ async fn try_deliver_issued_credential(
 
     let mut containers = Vec::with_capacity(job.definitions.len());
     let mut records = Vec::with_capacity(job.definitions.len());
-    for definition in &job.definitions {
+    for (definition, subject) in job.definitions.iter().zip(subjects) {
         let index = state
             .issued
             .lock()
@@ -874,7 +889,7 @@ async fn try_deliver_issued_credential(
                 "the revocation status list is exhausted; no further credentials can be issued",
             )?;
         allocated.push(index);
-        let minted = mint_credential(state, definition, holder_did, Some(index));
+        let minted = mint_credential(state, definition, holder_did, subject, Some(index));
         containers.push(CredentialContainer {
             credential_type: definition.credential_type.clone(),
             payload: json!(minted.jws),
@@ -963,6 +978,9 @@ pub(crate) fn status_list_url(state: &AppState) -> String {
 /// (`crate::oid4vci`) - so a holder gets the same credential whichever
 /// protocol it asked through.
 ///
+/// `subject` is what the credential says about the holder besides its `id`
+/// (`crate::issuer_config::Attestations::subject_claims`).
+///
 /// With `status_index`, the VC carries a `StatusList2021Entry` pointing at
 /// that bit of [`status_list_url`]. Both protocols pass one, and record an
 /// issued-credential entry the admin API can revoke (OID4VCI since the
@@ -976,11 +994,13 @@ pub(crate) fn mint_credential(
     state: &AppState,
     definition: &CredentialDefinition,
     holder_did: &str,
+    mut subject: Map<String, Value>,
     status_index: Option<usize>,
 ) -> MintedCredential {
     let issued_at = now_secs();
     let expires_at = issued_at + definition.validity;
     let id = format!("urn:uuid:{}", Uuid::new_v4());
+    subject.insert("id".to_string(), json!(holder_did));
     let mut vc = json!({
         "@context": [VC_CONTEXT],
         "id": id,
@@ -988,7 +1008,7 @@ pub(crate) fn mint_credential(
         "issuer": state.identity.own_did(),
         "issuanceDate": xsd_date_time(issued_at),
         "expirationDate": xsd_date_time(expires_at),
-        "credentialSubject": { "id": holder_did },
+        "credentialSubject": subject,
     });
     if let Some(index) = status_index {
         let list_url = status_list_url(state);

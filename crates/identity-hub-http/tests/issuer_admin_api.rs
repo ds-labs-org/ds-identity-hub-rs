@@ -639,7 +639,7 @@ async fn metadata_and_credential_requests_follow_the_catalog() {
     let (status, _) = hub
         .post(
             "/credentialdefinitions",
-            json!({"id": "dataprocessor", "credentialType": "DataProcessorCredential"}),
+            with_a_claim("dataprocessor", "DataProcessorCredential"),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
@@ -1279,6 +1279,14 @@ async fn issued_credentials_carry_their_issuance_and_expiration_dates() {
     }
 }
 
+/// A definition whose credentials can be issued to anyone.
+fn with_a_claim(id: &str, credential_type: &str) -> Value {
+    json!({
+        "id": id, "credentialType": credential_type, "attestations": ["membership"],
+        "mappings": [{"input": "status", "output": "credentialSubject.status"}]
+    })
+}
+
 /// Two credential types drawing on the same attestations, each with its own
 /// claims and validity.
 fn two_types() -> IssuerConfig {
@@ -1576,10 +1584,7 @@ async fn credential_requests_are_capped_at_sixteen_distinct_ids() {
     let ids: Vec<String> = (0..17).map(|i| format!("def-{i}")).collect();
     for id in &ids {
         let (status, _) = hub
-            .post(
-                "/credentialdefinitions",
-                json!({"id": id, "credentialType": "SomeCredential"}),
-            )
+            .post("/credentialdefinitions", with_a_claim(id, "SomeCredential"))
             .await;
         assert_eq!(status, StatusCode::CREATED);
     }

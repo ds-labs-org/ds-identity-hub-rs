@@ -1148,11 +1148,16 @@ including the first (wrong) fixes tried along the way).
   subcommands, and that the bare-invocation default is unchanged for both.
 - **The Issuer Service's credential catalog is in memory and only partly
   evaluated** (2026-10-14; previously one hardcoded `CredentialObject`).
-  Definitions are editable on the Issuer Admin API, but only `id`,
-  `credentialType`, `format` (`VC1_0_JWT` only) and `validity` affect what
-  is issued; `jsonSchema`/`jsonSchemaUrl`/`mappings`/`rules`/`attestations`
-  are stored and echoed, never evaluated, so every issued credential's
-  subject is just `{"id": <holder DID>}`. See "Issuer Admin API".
+  Definitions come from `--issuer-config` and are editable on the Issuer
+  Admin API. Since 2026-12-24 `attestations` and `mappings` fill the
+  credential's subject (`src/issuer_config.rs`), as in EDC; until then it was
+  just `{"id": <holder DID>}`, which EDC 1.0.0 refuses. `format` is
+  `VC1_0_JWT` only, and `jsonSchema`/`jsonSchemaUrl`/`rules` are stored and
+  echoed, never evaluated. Differences with EDC: attestations are in the file
+  only, not on the admin API; `static` is this hub's own; they are evaluated
+  when the credential is made, not when it is requested, so that an operator
+  can fill in a pending holder's properties before approving it. See "Issuer
+  Admin API".
 - **Keys are generated fresh on every process start** unless the hub runs
   with a key vault (`vault-oxnative` feature, see "Persistent identity
   keys"). Without one, nothing signed before a restart verifies after it.
@@ -1407,7 +1412,8 @@ Bounded like everything else reachable from outside:
 
 Simplified or not implemented:
 
-- **In memory only.** Definitions (beyond the seed), holders, processes,
+- **In memory only.** Changes to the configured definitions, holders
+  (with the properties their credentials are filled from), processes,
   issued-credential records and the status list are lost on restart. With
   a key vault, previously issued VCs still verify after it, revoked ones
   included (see "Persistent identity keys").

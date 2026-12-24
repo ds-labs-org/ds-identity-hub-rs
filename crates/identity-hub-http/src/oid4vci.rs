@@ -747,16 +747,16 @@ fn record_and_mint(
     holder_did: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     let now = now_secs();
-    let holder_id = {
+    let (holder_id, subject) = {
         let mut holders = state.holders.lock().expect("holders lock poisoned");
-        match holders.by_did(holder_did) {
+        let holder = match holders.by_did(holder_did) {
             Some(holder) if holder.status == HolderStatus::Rejected => {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     "holder has been rejected by this issuer",
                 ));
             }
-            Some(holder) => holder.holder_id.clone(),
+            Some(holder) => holder.clone(),
             None => {
                 let status = match state.config.holder_approval {
                     HolderApproval::Auto => HolderStatus::Approved,
@@ -771,14 +771,25 @@ fn record_and_mint(
                     created_at: now,
                 };
                 match holders.insert(holder) {
-                    Ok(holder) => holder.holder_id,
+                    Ok(holder) => holder,
                     Err(err) => {
                         tracing::warn!(?err, "refusing OID4VCI issuance: holder registry full");
                         return Err((StatusCode::SERVICE_UNAVAILABLE, "holder registry is full"));
                     }
                 }
             }
-        }
+        };
+        let attestations = &state.config.issuer.attestations;
+        let subject = attestations
+            .subject_claims(definition, &holder)
+            .map_err(|err| {
+                tracing::warn!(error = %err, "refusing OID4VCI issuance");
+                (
+                    StatusCode::BAD_REQUEST,
+                    "this issuer lacks the data about the holder that the credential needs",
+                )
+            })?;
+        (holder.holder_id, subject)
     };
     let Some(index) = state
         .issued
@@ -825,7 +836,7 @@ fn record_and_mint(
             "too many credential requests in flight",
         ));
     }
-    let minted = mint_credential(state, definition, holder_did, Some(index));
+    let minted = mint_credential(state, definition, holder_did, subject, Some(index));
     state
         .issued
         .lock()

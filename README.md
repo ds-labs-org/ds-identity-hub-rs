@@ -180,8 +180,8 @@ section 1; tests are in `crates/identity-hub-http/tests/issuer_admin_api.rs`.
 | `GET /credentials/{id}/status` | `200 {"status": "active"\|"revoked"}` / `404` |
 | `POST /credentials/{id}/revoke` | `200` + record (idempotent); sets the status-list bit |
 
-The catalog starts with one definition, `membership-credential` /
-`MembershipCredential`. `GET /metadata` lists every definition, and a DCP
+The catalog starts with the definitions of `--issuer-config` (see
+"Which credentials are issued"). `GET /metadata` lists every definition, and a DCP
 Credential Request naming an unknown definition id is `400`.
 
 `--holder-approval auto|manual` (default `auto`) decides what a Credential
@@ -287,6 +287,36 @@ cargo run -p identity-hub-http --bin identity-hub -- issuer-service --bind 0.0.0
 curl -s -H 'Authorization: Bearer change-me' http://127.0.0.1:8182/v1alpha/participants/aXNzdWVy
 ```
 
+### Which credentials are issued
+
+`--issuer-config <file>` (or env `IDENTITY_HUB_ISSUER_CONFIG`) lists the
+credential types this issuer issues and what each says about its holder, as in
+[`examples/issuer-config.json`](examples/issuer-config.json). The model and the
+field names are those of EDC IdentityHub's issuer.
+
+- **`attestations`** are sources of data about a holder. `holder` gives the
+  `properties` an operator set on the holder (`POST`/`PUT /holders`); `static`,
+  which EDC doesn't have, gives the `claims` of its `configuration`, the same
+  for everyone. If a definition uses two that give the same name, the later one
+  counts.
+- **`credentialDefinitions`** are the types: `id`, `credentialType`, `validity`
+  in seconds (default 3600), the `attestations` it draws on and its `mappings`.
+- **`mappings`** copy one value each, from `input` to `output`, both dotted
+  paths. An `output` starts with `credentialSubject.`. With `required`, a holder
+  without the value gets no credential.
+
+A credential that would have no claims is not issued: over DCP its process ends
+`ERRORED` with the reason in `errorDetail`, over OID4VCI the wallet gets
+`credential_request_denied`. The hub does not start with a file that has a
+mistake in it. `rules` are not supported and are refused in the file; the admin
+API stores them, unevaluated.
+
+Without a file, the hub issues a `MembershipCredential` with
+`membership.status` `Active`
+([`default-issuer-config.json`](crates/identity-hub-http/src/default-issuer-config.json)).
+The admin API changes the definitions until the next restart, and can only use
+attestations that are in the file.
+
 Issuer Admin API flags (issuer-service only):
 
 | Flag | Default | Meaning |
@@ -295,6 +325,7 @@ Issuer Admin API flags (issuer-service only):
 | `--admin-token <token>` / env `IDENTITY_HUB_ADMIN_TOKEN` | unset | bearer token; unset or empty = no admin listener |
 | `--participant-context-id <id>` | `issuer` | the one `{pc}` the admin API answers to |
 | `--holder-approval auto\|manual` | `auto` | approval policy for unknown DIDs |
+| `--issuer-config <file>` / env `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | the credentials to issue |
 
 OID4VCI round trip between the two. Start the Credential Service with
 `--trusted-issuer-did did:web:localhost%3A8081:issuer-service` so it accepts

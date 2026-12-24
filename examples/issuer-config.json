@@ -1,0 +1,32 @@
+{
+  "attestations": [
+    { "id": "holder", "attestationType": "holder" },
+    {
+      "id": "dataspace",
+      "attestationType": "static",
+      "configuration": { "claims": { "dataspace": "Example Dataspace" } }
+    }
+  ],
+  "credentialDefinitions": [
+    {
+      "id": "membership",
+      "credentialType": "MembershipCredential",
+      "validity": 31536000,
+      "attestations": ["holder", "dataspace"],
+      "mappings": [
+        { "input": "dataspace", "output": "credentialSubject.memberOf", "required": true },
+        { "input": "memberSince", "output": "credentialSubject.since" }
+      ]
+    },
+    {
+      "id": "data-processor",
+      "credentialType": "DataProcessorCredential",
+      "validity": 7776000,
+      "attestations": ["holder"],
+      "mappings": [
+        { "input": "contract.version", "output": "credentialSubject.contractVersion", "required": true },
+        { "input": "contract.level", "output": "credentialSubject.level", "required": true }
+      ]
+    }
+  ]
+}
