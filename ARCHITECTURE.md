@@ -420,16 +420,27 @@ see "DCP TCK conformance snapshot" below, which is unchanged by this work
   including the nested `token` (access-token) claim when
   `bearer_access_scope` is requested, per `base.protocol.md`.
 
-### The STS-party identity
+### Whose tokens the STS issues
 
-`identity_hub_core::sts`'s embedded STS mints tokens signed by a **second,
-synthetic identity** this process also generates and hosts a `did:web`
-document for (path segment `sts-party`) — never by the Credential/Issuer
-Service's own identity. This matters for the real TCK run: the TCK, acting
-as verifier, calls this STS to obtain the nested access-token half of the
-Self-Issued ID Token it then constructs and signs *itself* with its own
-generated key, addressed to this service. See that module's doc comment for
-the full round-trip.
+**2026-12-24.** The participant's own: the STS signs with the same DID and
+key as the Credential Service. Its client is another component of that
+participant, typically its control plane, which then needs no key. Until this
+date it signed as a second, synthetic `sts-party` identity, whose tokens no
+verifier could match with the credentials; sections below that mention it are
+the record of that time.
+
+This is what EDC 1.0.0 does, read at the `v1.0.0` tags:
+
+| | EDC |
+|---|---|
+| A verifier refuses a token whose issuer is not the holder of the presentation | Connector, `DcpIdentityService.java:176`, `215-226` |
+| The control plane has a token URL, a client id and a secret, no key | Connector, `StsRemoteClientExtension.java:37-42` |
+| The Identity Hub writes the participant's DID as `iss` and `sub` | IdentityHub, `StsClientTokenGeneratorServiceImpl.java:56-59` |
+| Access token: `iss` = `aud` = the participant, `sub` = who may present it | IdentityHub, `EmbeddedSecureTokenService.java:113-128`, checked in `SelfIssuedTokenVerifierImpl.java:116-139` |
+| `token` parameter: another participant's access token, passed on | IdentityHub, `StsClientTokenGeneratorServiceImpl.java:42-43` |
+
+**Whoever holds the client secret can act as the participant.** The secret
+goes in the request's body: use `https`, or a network only the two share.
 
 **A real networking gotcha, found and fixed by actually running the TCK**:
 the TCK's own embedded callback server (hosting its self-generated
@@ -742,8 +753,8 @@ including the first (wrong) fixes tried along the way).
     sub-millisecond); if a legitimate destination ever needs more, the fix
     is to raise this value, not to remove the timeout.
   - **The residual limitation, stated plainly.** `127.0.0.1` stays
-    allow-listed because `AppState::new` currently hosts the synthetic
-    `sts_party` identity there — so, in this bootstrap, an attacker-chosen
+    allow-listed for local set-ups (it used to host the `sts_party` identity,
+    gone since 2026-12-24) — so, in this bootstrap, an attacker-chosen
     `iss` pointing at some *other* loopback service on the same host is
     still technically reachable if one happens to be listening. This is not
     fixed by this change, and isn't being claimed as fixed: a real

@@ -40,8 +40,8 @@
 //! Both are one underlying gap - `auth::verify_nested_access_token` (new in
 //! this module's fix) genuinely authenticates the nested token (signature
 //! verified against its own resolved `did:web` issuer, not expired) and
-//! binds it back to the outer envelope's own caller (`aud` must equal the
-//! outer envelope's `sub`) - any failure now rejects the whole request
+//! binds it back to the outer envelope's own caller (its `sub`, as EDC's
+//! Identity Hub has it, must equal the outer envelope's `sub`) - any failure now rejects the whole request
 //! (`401`), rather than silently degrading to unrestricted access.
 
 use std::sync::Arc;
@@ -59,12 +59,11 @@ use tokio::net::TcpListener;
 /// (which use `Config::for_test`'s fixed, never-actually-dialed
 /// `"localhost:0"` `did_host` - fine as long as nothing ever needs to
 /// resolve the *service's own* DID over real HTTP), this module's fix
-/// genuinely resolves `state.sts_party`'s own `did:web` document to verify
+/// genuinely resolves the callers' `did:web` documents to verify
 /// a nested access token's signature - so the listener is bound *first*,
 /// and its real ephemeral port is threaded into `Config::for_test` as both
-/// `bind_addr` (which `AppState::new` derives `sts_party`'s own `did:web`
-/// host from) and `did_host`, so `state.identity`/`state.sts_party`'s own
-/// DID documents are genuinely reachable at the address this test's
+/// `bind_addr` and `did_host`, so `state.identity`'s own
+/// DID document is genuinely reachable at the address this test's
 /// `reqwest` client will actually dial - the same pattern `dcp_tck.rs`
 /// already establishes for the real TCK run, just on loopback instead of
 /// `host.docker.internal`.
@@ -153,17 +152,17 @@ fn seed_membership_credential(state: &AppState) {
 /// Mints a real, correctly-signed nested Verifiable-Presentation access
 /// token - the exact shape this bootstrap's own embedded STS
 /// (`identity_hub_core::sts::issue_token`) produces for its `token` claim -
-/// but bound (`aud`) to whichever party the caller asks for, so a test can
+/// but bound (`sub`) to whichever party the caller asks for, so a test can
 /// mint one bound to a party *other* than whoever presents it (the
 /// confused-deputy setup).
-fn mint_access_token(sts_party: &ServiceIdentity, bound_to_did: &str, scope: &str) -> String {
+fn mint_access_token(participant: &ServiceIdentity, bound_to_did: &str, scope: &str) -> String {
     let now = dcp_core::now_secs();
     sign(
-        sts_party,
+        participant,
         json!({
-            "iss": sts_party.own_did(),
-            "sub": sts_party.own_did(),
-            "aud": bound_to_did,
+            "iss": participant.own_did(),
+            "sub": bound_to_did,
+            "aud": participant.own_did(),
             "scope": scope,
             "iat": now,
             "exp": now + 300,
@@ -226,7 +225,7 @@ async fn presentation_query_rejects_a_nested_token_forwarded_to_a_different_part
     // Minted for/bound to `verifier`, exactly like a genuine grant the
     // real STS would issue in response to `@AuthToken` - but it is
     // `third_party` who ends up presenting it.
-    let nested = mint_access_token(&state.sts_party, verifier.own_did(), MEMBERSHIP_SCOPE);
+    let nested = mint_access_token(&state.identity, verifier.own_did(), MEMBERSHIP_SCOPE);
     let outer = mint_outer_envelope(&third_party, state.identity.own_did(), Some(&nested));
 
     let response = query(&base, &outer).await;
@@ -260,7 +259,7 @@ async fn presentation_query_rejects_an_undecodable_nested_token() {
 }
 
 /// Regression guard: a nested access token that is genuinely well-formed,
-/// correctly signed, not expired, and bound (`aud`) back to the very party
+/// correctly signed, not expired, and bound (`sub`) back to the very party
 /// presenting it must still work exactly as before - authentication must
 /// not reject a legitimate grant.
 #[tokio::test]
@@ -269,7 +268,7 @@ async fn presentation_query_accepts_a_nested_token_bound_to_its_own_presenter() 
     seed_membership_credential(&state);
     let verifier = spawn_identity("verifier").await;
 
-    let nested = mint_access_token(&state.sts_party, verifier.own_did(), MEMBERSHIP_SCOPE);
+    let nested = mint_access_token(&state.identity, verifier.own_did(), MEMBERSHIP_SCOPE);
     let outer = mint_outer_envelope(&verifier, state.identity.own_did(), Some(&nested));
 
     let response = query(&base, &outer).await;
@@ -292,11 +291,11 @@ async fn presentation_query_rejects_an_expired_nested_token() {
 
     let now = dcp_core::now_secs();
     let expired_nested = sign(
-        &state.sts_party,
+        &state.identity,
         json!({
-            "iss": state.sts_party.own_did(),
-            "sub": state.sts_party.own_did(),
-            "aud": verifier.own_did(),
+            "iss": state.identity.own_did(),
+            "sub": verifier.own_did(),
+            "aud": state.identity.own_did(),
             "scope": MEMBERSHIP_SCOPE,
             "iat": now - 1000,
             "exp": now - 300,

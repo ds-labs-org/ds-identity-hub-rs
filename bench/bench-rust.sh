@@ -33,7 +33,7 @@ TARGET_DID="did:web:127.0.0.1%3A${RUST_PORT}:credential-service"
 TARGET_BASE_URL="http://127.0.0.1:${RUST_PORT}"
 PRESENTATION_URL="${TARGET_BASE_URL}/presentations/query"
 # 2026-09-20 post-hardening addition: `AppState::new` derives this process's
-# own STS-party identity as `did:web:127.0.0.1%3A<bind port>:sts-party`
+# own identity as `did:web:127.0.0.1%3A<bind port>:credential-service`
 # (`crates/identity-hub-http/src/state.rs`) - deterministic from RUST_PORT
 # alone, so this is computed rather than discovered. verifier-token's own
 # `seed_credential` authenticates its Storage API seed call with a token
@@ -49,7 +49,7 @@ PRESENTATION_URL="${TARGET_BASE_URL}/presentations/query"
 # `identity_hub_http::outbound::OutboundPolicy` already allow-lists
 # unconditionally (see its own module doc comment) - `--allow-resolve-host`
 # is not needed for this bench setup.
-STS_PARTY_DID="did:web:127.0.0.1%3A${RUST_PORT}:sts-party"
+HUB_DID="did:web:127.0.0.1%3A${RUST_PORT}:credential-service"
 
 VUS="${VUS:-20}"
 DURATION="${DURATION:-30s}"
@@ -73,7 +73,7 @@ echo "Building release binaries (no-op if already built) ..."
 echo "Starting ds-identity-hub-rs Credential Service on :${RUST_PORT} ..."
 nohup "$REPO_ROOT/target/release/identity-hub" credential-service \
   --bind "0.0.0.0:${RUST_PORT}" --did-host "127.0.0.1:${RUST_PORT}" \
-  --trusted-issuer-did "$STS_PARTY_DID" \
+  --trusted-issuer-did "$HUB_DID" \
   --sts-client-secret tck-secret \
   > "$RESULTS_DIR/service.log" 2>&1 &
 for _ in $(seq 1 60); do

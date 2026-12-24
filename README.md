@@ -50,7 +50,9 @@ or `identity-hub issuer-service`):
 Both modes also host a `did:web`-resolvable DID document
 (`GET /<segment>/did.json`) and a minimal Secure Token Service (`POST
 /sts/token`, an OAuth2 `client_credentials`-grant-shaped endpoint that
-mints real ES256-signed Self-Issued ID Tokens).
+mints real ES256-signed Self-Issued ID Tokens **in this participant's
+name**). It is what the participant's control plane gets its tokens from, as
+EDC's does; whoever has its client secret can act as the participant.
 
 ### OpenID for Verifiable Credential Issuance (OID4VCI 1.0), side by side
 
