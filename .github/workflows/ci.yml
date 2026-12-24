@@ -51,6 +51,16 @@ jobs:
       - name: Run tests (trusted-issuers-registry feature)
         run: cargo test -p identity-hub-http --features trusted-issuers-registry
 
+      # Same for the persistent key vault, whose storage engine is young.
+      - name: Default build has no oxnative dependency
+        run: "! cargo tree -e normal -p identity-hub-http | grep -q oxnative"
+
+      - name: Run clippy (vault-oxnative feature)
+        run: cargo clippy -p identity-hub-http --all-targets --features vault-oxnative -- -D warnings
+
+      - name: Run tests (vault-oxnative feature)
+        run: cargo test -p identity-hub-http --features vault-oxnative
+
   dcp-tck:
     name: DCP TCK conformance (Credential Service scope)
     runs-on: ubuntu-latest

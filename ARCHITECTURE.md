@@ -1142,13 +1142,44 @@ including the first (wrong) fixes tried along the way).
   is issued; `jsonSchema`/`jsonSchemaUrl`/`mappings`/`rules`/`attestations`
   are stored and echoed, never evaluated, so every issued credential's
   subject is just `{"id": <holder DID>}`. See "Issuer Admin API".
-- **Keys are generated fresh on every process start**, never persisted —
-  safe for a self-hosted `did:web` identity (the document is served by the
-  same process that signs with the key), matching `ds-dcp-core-rs`'s own
-  `HolderIdentity` design; see that crate's doc comment for the full
-  argument. Not a decision to reconsider without also reconsidering
-  whether this hub needs a stable, persisted identity across restarts (a
-  real deployment would).
+- **Keys are generated fresh on every process start** unless the hub runs
+  with a key vault (`vault-oxnative` feature, see "Persistent identity
+  keys"). Without one, nothing signed before a restart verifies after it.
+
+## Persistent identity keys
+
+**2026-12-24.** Every identity gets its key from an
+`identity_hub_core::keys::KeyStore`, asked by DID at startup:
+`load_or_create(did)`. Two implementations:
+
+- `EphemeralKeys` (default): a new key each time, never stored.
+- `identity-hub-vault-oxnative`, behind the `vault-oxnative` feature: one
+  record per DID in an encrypted
+  [oxnative](https://github.com/ds-labs-org/oxnative) column family.
+
+Decisions:
+
+- **Fail closed.** A missing or wrong vault key, an unreadable record or a
+  vault opened by another process stops the hub. It never falls back to a
+  new key, which would silently change a published identity.
+- **Durable before use.** A new key is synced to disk before it signs
+  anything or appears in a DID document.
+- **oxnative directly, not the Oxigraph fork.** A key store is key-value.
+  The fork's vaulted graphs are not wired into its public API yet, and this
+  crate doesn't wait for them.
+- **The vault key comes from a file** of 32 bytes, refused if "others" have
+  any access to it. Group access is allowed.
+- **The key is in this process's memory** while it runs. Signing outside the
+  process (OpenBao Transit, an HSM) would need a signing interface instead
+  of `load_or_create`; it is not implemented.
+
+Not covered: key rotation (one key per DID, `#dsp-key`), several DIDs per
+hub (the store is ready for it, the HTTP surface isn't), and **the issuer's
+other state**. Definitions, holders, issued-credential records and the
+revocation list are still in memory. With persistent keys, credentials issued
+before a restart keep verifying while the revocation list starts empty, so a
+revoked credential is valid again until it expires. The issuer service logs a
+warning about it at startup.
 
 ## Trusted issuers registry
 
@@ -1366,9 +1397,9 @@ Bounded like everything else reachable from outside:
 Simplified or not implemented:
 
 - **In memory only.** Definitions (beyond the seed), holders, processes,
-  issued-credential records and the status list are lost on restart - and
-  the issuer key is regenerated anyway (see "Keys are generated fresh"),
-  so previously issued VCs would not verify after a restart regardless.
+  issued-credential records and the status list are lost on restart. With
+  a key vault, previously issued VCs still verify after it, revoked ones
+  included (see "Persistent identity keys").
 - **Single tenant.** One participant context; there is no participant
   CRUD, only `GET /v1alpha/participants/{pc}`.
 - **Suspend/resume are not implemented** (not routed); revocation is the
@@ -1420,8 +1451,7 @@ Simplified or not implemented:
 - **Presentation Exchange `presentationDefinition` support** — genuinely
   rejected with `501 Not Implemented` rather than silently accepted or
   faked (see "What's implemented").
-- **A live dataspace control plane, HSM, or persistent key/credential
-  store.**
+- **A live dataspace control plane, HSM, or persistent credential store.**
 
 ## DCP TCK conformance snapshot
 

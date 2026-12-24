@@ -22,6 +22,8 @@
 use dcp_core::DcpKeyPair;
 use serde_json::{Value, json};
 
+use crate::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+
 /// `@context` entries a DID document needs: the plain DID Core context plus
 /// the DCP JSON-LD context (the same combination the spec's own examples
 /// use for a document carrying a `CredentialService`/`IssuerService` entry).
@@ -44,22 +46,30 @@ pub struct ServiceIdentity {
 }
 
 impl ServiceIdentity {
-    /// Builds a fresh identity: `did:web:<did_host, ':' percent-encoded>:<did_path_segment>`,
-    /// with a freshly generated P-256 key pair. Like `HolderIdentity` in
-    /// `ds-dcp-core-rs`, the key is never persisted - this is a self-hosted
-    /// `did:web` identity, so whichever key is running when a document is
-    /// resolved is, by construction, correct (see that crate's own doc
-    /// comment on `HolderIdentity` for the full argument).
+    /// An identity with a freshly generated key that is never stored, for
+    /// tests and throwaway instances. What it signs stops verifying once
+    /// this process is gone; see [`with_keys`](Self::with_keys).
     pub fn new(did_host: &str, did_path_segment: impl Into<String>) -> Self {
+        Self::with_keys(did_host, did_path_segment, &EphemeralKeys)
+            .expect("ephemeral keys never fail")
+    }
+
+    /// The identity `did:web:<did_host, ':' percent-encoded>:<did_path_segment>`,
+    /// signing with the key `keys` holds for that DID.
+    pub fn with_keys(
+        did_host: &str,
+        did_path_segment: impl Into<String>,
+        keys: &dyn KeyStore,
+    ) -> Result<Self, KeyStoreError> {
         let did_path_segment = did_path_segment.into();
         let own_did = format!(
             "did:web:{}:{did_path_segment}",
             did_host.replace(':', "%3A")
         );
-        Self {
-            key_pair: DcpKeyPair::generate(own_did),
+        Ok(Self {
+            key_pair: keys.load_or_create(&own_did)?,
             did_path_segment,
-        }
+        })
     }
 
     pub fn own_did(&self) -> &str {

@@ -1,11 +1,12 @@
 use std::net::SocketAddr;
 
 use clap::{Parser, Subcommand};
+use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
 use identity_hub_core::scope::DEFAULT_SCOPE_PATTERN;
 use identity_hub_http::config::{
     DEFAULT_ADMIN_BIND, DEFAULT_PARTICIPANT_CONTEXT_ID, HolderApproval, Mode,
 };
-use identity_hub_http::{Config, build, build_admin, serve};
+use identity_hub_http::{Config, build_admin, build_with_keys, serve};
 
 /// ds-identity-hub-rs: a from-scratch Rust DCP Identity Hub bootstrap. Boots
 /// as either a Credential Service (Verifiable Presentation Protocol +
@@ -141,6 +142,42 @@ struct CommonArgs {
     /// creates a pending holder whose requests wait for an operator.
     #[arg(long, value_enum, default_value_t = HolderApproval::Auto)]
     holder_approval: HolderApproval,
+    #[cfg(feature = "vault-oxnative")]
+    #[command(flatten)]
+    vault: VaultArgs,
+}
+
+/// Where the identity keys are kept across restarts. Without these flags the
+/// keys are new at each start.
+#[cfg(feature = "vault-oxnative")]
+#[derive(Debug, Clone, clap::Args)]
+struct VaultArgs {
+    /// Directory of the encrypted key vault, created on first use. One
+    /// running hub per vault.
+    #[arg(long, env = "IDENTITY_HUB_VAULT_PATH", requires = "vault_key_file")]
+    vault_path: Option<std::path::PathBuf>,
+    /// File holding the 32 random bytes that encrypt the vault, not
+    /// accessible to "others". Losing it loses the identities.
+    #[arg(long, env = "IDENTITY_HUB_VAULT_KEY_FILE", requires = "vault_path")]
+    vault_key_file: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "vault-oxnative")]
+impl VaultArgs {
+    fn open(&self) -> Result<Option<Box<dyn KeyStore>>, KeyStoreError> {
+        let (Some(path), Some(key_file)) = (&self.vault_path, &self.vault_key_file) else {
+            return Ok(None);
+        };
+        let vault = identity_hub_vault_oxnative::OxnativeVault::open(path, key_file)?;
+        Ok(Some(Box::new(vault)))
+    }
+}
+
+/// Stops the process: a hub that can't read its keys must not start with
+/// others.
+fn exit_on_key_error(err: KeyStoreError) -> ! {
+    tracing::error!(error = %err, "cannot load the identity keys");
+    std::process::exit(1);
 }
 
 impl CommonArgs {
@@ -197,6 +234,13 @@ async fn main() {
         .init();
 
     let cli = Cli::parse();
+    #[cfg(feature = "vault-oxnative")]
+    let vault = {
+        let (CliMode::CredentialService(args) | CliMode::IssuerService(args)) = &cli.mode;
+        args.vault.open().unwrap_or_else(|e| exit_on_key_error(e))
+    };
+    #[cfg(not(feature = "vault-oxnative"))]
+    let vault: Option<Box<dyn KeyStore>> = None;
     let config = match cli.mode {
         CliMode::CredentialService(args) => args.into_config(Mode::CredentialService),
         CliMode::IssuerService(args) => args.into_config(Mode::IssuerService),
@@ -241,7 +285,20 @@ async fn main() {
         );
     }
 
-    let (state, router) = build(config.clone());
+    if vault.is_none() {
+        tracing::warn!(
+            "no key vault configured: the identity keys are new at each start, and what this \
+             process signs stops verifying after a restart"
+        );
+    } else if config.mode == Mode::IssuerService {
+        tracing::warn!(
+            "only the keys are kept across restarts: the revocation list is not, so a credential \
+             revoked before a restart verifies as valid again until it expires"
+        );
+    }
+    let keys = vault.as_deref().unwrap_or(&EphemeralKeys);
+    let (state, router) =
+        build_with_keys(config.clone(), keys).unwrap_or_else(|e| exit_on_key_error(e));
 
     // Proves the Contreforts round trip at startup, mirroring
     // ds-sql-dps-rs's dataplane/src/lib.rs::build(): the same graph this
@@ -661,5 +718,39 @@ mod sts_client_secret_tests {
         let config = args.into_config(Mode::IssuerService);
         assert_eq!(config.sts_client_secret, "s3cret");
         assert_eq!(config.sts_client_id, "tck-client");
+    }
+}
+
+/// Persistent identity keys (`vault-oxnative` feature).
+#[cfg(test)]
+mod vault_flag_tests {
+    use super::*;
+
+    fn parses(extra: &[&str]) -> bool {
+        let argv = [
+            "identity-hub",
+            "issuer-service",
+            "--sts-client-secret",
+            "test-secret",
+        ];
+        Cli::try_parse_from(argv.iter().chain(extra)).is_ok()
+    }
+
+    const BOTH: [&str; 4] = ["--vault-path", "/v", "--vault-key-file", "/k"];
+
+    #[test]
+    #[cfg(not(feature = "vault-oxnative"))]
+    fn without_the_feature_the_vault_flags_do_not_exist() {
+        assert!(!parses(&BOTH));
+    }
+
+    /// One flag alone must not start a hub with throwaway keys.
+    #[test]
+    #[cfg(feature = "vault-oxnative")]
+    fn the_vault_flags_only_work_together() {
+        assert!(parses(&[]));
+        assert!(parses(&BOTH));
+        assert!(!parses(&BOTH[..2]));
+        assert!(!parses(&BOTH[2..]));
     }
 }
