@@ -68,6 +68,10 @@
 //! See the handoff spec accompanying this change for the exact rule each
 //! test expects.
 
+// `sts_party`, in the accounts above and below, was the separate identity
+// the STS signed with until 2026-12-24; it now signs as `state.identity`, and
+// the nested token names its presenter in `sub`, not in `aud`.
+
 use std::sync::Arc;
 
 use identity_hub_core::identity::ServiceIdentity;

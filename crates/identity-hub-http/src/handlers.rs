@@ -94,8 +94,7 @@ fn validation_error_response(err: ValidationError) -> Response {
 // ---- DID hosting ----
 
 /// `GET /<segment>/did.json` - resolvable per the `did:web` method for
-/// either this process's own identity (`did.holder`/`did.issuer`) or the
-/// synthetic STS-party identity (see `identity_hub_core::sts`'s module doc).
+/// this process's own identity (`did.holder`/`did.issuer`).
 async fn did_document(State(state): State<Arc<AppState>>, Path(segment): Path<String>) -> Response {
     if segment == state.identity.did_path_segment {
         let service_type = match state.mode() {
@@ -107,8 +106,6 @@ async fn did_document(State(state): State<Arc<AppState>>, Path(segment): Path<St
             .identity
             .did_document(&[(service_type, base_url.as_str())]);
         Json(doc).into_response()
-    } else if segment == state.sts_party.did_path_segment {
-        Json(state.sts_party.did_document(&[])).into_response()
     } else {
         StatusCode::NOT_FOUND.into_response()
     }
@@ -124,6 +121,8 @@ struct StsFormBody {
     audience: String,
     #[serde(default)]
     bearer_access_scope: Option<String>,
+    #[serde(default)]
+    token: Option<String>,
 }
 
 /// `POST /sts/token` - a minimal OAuth2 `client_credentials`-grant-shaped
@@ -132,14 +131,14 @@ struct StsFormBody {
 async fn sts_token(State(state): State<Arc<AppState>>, Form(body): Form<StsFormBody>) -> Response {
     let result = sts::issue_token(
         &state.sts_config,
-        &state.sts_party,
+        &state.identity,
         StsTokenRequest {
             grant_type: body.grant_type,
             client_id: body.client_id,
             client_secret: body.client_secret,
             audience: body.audience,
             bearer_access_scope: body.bearer_access_scope,
-            own_service_did: state.identity.own_did().to_string(),
+            token: body.token,
         },
     );
     match result {
@@ -274,10 +273,10 @@ async fn presentation_query(
 /// - `Ok(types)`, non-empty: a nested token is present and was genuinely
 ///   authenticated and authorized by `auth::verify_nested_access_token`
 ///   (signature verified against its own resolved `did:web` issuer, issued
-///   by this service's own STS party - the only issuer this bootstrap
+///   by this participant itself - the only issuer this bootstrap
 ///   recognizes as authoritative over its own credentials, not merely
 ///   self-consistent - not expired, and bound back to `outer_sub` via its
-///   own `aud` claim) - `types` is whatever its `scope` claim actually
+///   own `sub` claim) - `types` is whatever its `scope` claim actually
 ///   grants.
 /// - `Err(_)`: a nested token is present but failed authentication or
 ///   authorization - `presentation_query` must reject the whole request
@@ -296,7 +295,7 @@ async fn granted_credential_types(
     let Some(nested_token) = claims.get("token").and_then(Value::as_str) else {
         return Ok(Vec::new());
     };
-    let nested_payload = verify_nested_access_token(nested_token, outer_sub, &state.sts_party)?;
+    let nested_payload = verify_nested_access_token(nested_token, outer_sub, &state.identity)?;
     let granted_scope = nested_payload
         .get("scope")
         .and_then(Value::as_str)

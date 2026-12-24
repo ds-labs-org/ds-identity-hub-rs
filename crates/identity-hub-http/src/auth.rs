@@ -79,7 +79,7 @@ pub enum AuthError {
     #[error("nested access token has expired")]
     NestedTokenExpired,
     #[error(
-        "nested access token is not bound to the party presenting it (aud does not match the outer envelope's own caller)"
+        "nested access token is not bound to the party presenting it (its sub is not the outer envelope's own caller)"
     )]
     NestedTokenNotBoundToCaller,
     #[error("nested access token issuer '{0}' is not authoritative for this service's credentials")]
@@ -243,18 +243,17 @@ pub fn check_trusted_issuer(
 ///
 /// Concretely:
 /// - the nested token's own `iss` must equal `authority`'s DID (this
-///   service's own STS party - the only party this bootstrap's
+///   participant itself - the only party this bootstrap's
 ///   Presentation API recognizes as able to grant reads of its own store,
 ///   see `handlers::granted_credential_types`'s call site for why), so no
 ///   other party's token is ever looked at further;
 /// - its `kid` is `authority`'s own key and its signature verifies against
 ///   that key, which this process holds: no DID document is fetched
-///   (2026-10-16 audit, E5 - the STS party lives at `127.0.0.1:<bind port>`,
-///   so resolving it with `--insecure-http false` went to an
-///   `https://127.0.0.1` nothing serves, and every presentation failed);
+///   (2026-10-16 audit, E5);
+/// - its `aud` is `authority` too: it is meant for this service;
 /// - it has not expired;
 /// - and - the confused-deputy fix, closing `cs_04_03_03_idTokenInvalidIssuerSub` -
-///   its own `aud` claim equals `outer_sub` (the outer envelope's own
+///   its own `sub` claim equals `outer_sub` (the outer envelope's own
 ///   `iss`/`sub`, i.e. whoever is actually presenting this request): a
 ///   nested token minted for/bound to a *different* party is a forwarded
 ///   token, not a legitimate grant to the party presenting it now. This
@@ -301,8 +300,13 @@ pub fn verify_nested_access_token(
         return Err(AuthError::NestedTokenExpired);
     }
 
-    let nested_aud = payload.get("aud").and_then(Value::as_str).unwrap_or("");
-    if nested_aud != outer_sub {
+    if payload.get("aud").and_then(Value::as_str) != Some(authority.own_did()) {
+        return Err(AuthError::InvalidNestedToken(
+            "nested token is not meant for this Credential Service".to_string(),
+        ));
+    }
+    let nested_sub = payload.get("sub").and_then(Value::as_str).unwrap_or("");
+    if nested_sub != outer_sub {
         return Err(AuthError::NestedTokenNotBoundToCaller);
     }
 

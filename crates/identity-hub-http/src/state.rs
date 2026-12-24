@@ -209,11 +209,6 @@ pub struct AppState {
     /// This process's own identity: the Credential Service's `did.holder`
     /// or the Issuer Service's `did.issuer`.
     pub identity: ServiceIdentity,
-    /// A second, synthetic identity this process also generates and hosts a
-    /// `did:web` document for, used only to sign tokens minted by the
-    /// embedded STS - see `identity_hub_core::sts`'s module doc for why this
-    /// must be a separate identity from `identity` above.
-    pub sts_party: ServiceIdentity,
     pub sts_config: StsConfig,
     pub scope_matcher: ScopeMatcher,
     /// Storage API backing store (Credential Service mode).
@@ -283,8 +278,6 @@ impl AppState {
     pub fn with_keys(config: Config, keys: &dyn KeyStore) -> Result<Self, KeyStoreError> {
         let identity =
             ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), keys)?;
-        let sts_party_host = format!("127.0.0.1:{}", config.bind_addr.port());
-        let sts_party = ServiceIdentity::with_keys(&sts_party_host, "sts-party", keys)?;
         let scope_matcher = ScopeMatcher::new(&config.scope_pattern)
             .expect("configured scope pattern is a valid regex");
         let sts_config = StsConfig::new(
@@ -295,8 +288,7 @@ impl AppState {
         // make an outbound HTTP request to - see `crate::outbound`'s module
         // doc comment for the matching rule and `../../ARCHITECTURE.md`'s
         // "What's simplified or stubbed" for the full derivation reasoning
-        // and its one residual limitation (127.0.0.1 staying allow-listed
-        // for as long as `sts_party` is bootstrapped there).
+        // and its one residual limitation (127.0.0.1 staying allow-listed).
         let outbound_hosts = [
             // This service's own externally-advertised did:web host - it
             // must be able to resolve, and be resolved as, itself.
@@ -306,8 +298,7 @@ impl AppState {
                 .next()
                 .unwrap_or(config.did_host.as_str())
                 .to_string(),
-            // `sts_party` is bootstrapped at exactly this host (see above) -
-            // this process must be able to resolve its own STS-party DID.
+            // Local set-ups: the tests, the benchmark.
             "127.0.0.1".to_string(),
             // The exact same host the reqwest DNS override above pins - see
             // `HOST_DOCKER_INTERNAL`'s own doc comment for why this process
@@ -374,7 +365,6 @@ impl AppState {
         Ok(Self {
             config,
             identity,
-            sts_party,
             sts_config,
             scope_matcher,
             store: InMemoryCredentialStore::new(),
