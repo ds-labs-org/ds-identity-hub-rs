@@ -580,7 +580,7 @@ impl StatusList {
         self.bits[index / 8] & (0x80u8 >> (index % 8)) != 0
     }
 
-    /// `encodedList`: GZIP of the bitstring, base64url without padding.
+    /// `encodedList`: GZIP of the bitstring, in base64 as StatusList2021 says.
     pub fn encoded(&self) -> String {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
@@ -589,7 +589,7 @@ impl StatusList {
         let gzipped = encoder
             .finish()
             .expect("finishing an in-memory gzip encoder cannot fail");
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(gzipped)
+        base64::engine::general_purpose::STANDARD.encode(gzipped)
     }
 }
 

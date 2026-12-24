@@ -199,7 +199,7 @@ once (`503` otherwise).
 Every credential delivered over DCP carries a `StatusList2021Entry`
 pointing at `<base>/statuslist/revocation`, a public JWT
 (`application/vc+jwt`) signed with the issuer key whose
-`credentialSubject.encodedList` is the GZIP + base64url (no padding) of a
+`credentialSubject.encodedList` is the GZIP + base64 of a
 131072-bit list, most significant bit first.
 
 All of this state is in memory and lost on restart.
