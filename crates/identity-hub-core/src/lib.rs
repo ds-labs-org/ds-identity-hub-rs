@@ -12,8 +12,10 @@
 
 pub mod credential;
 pub mod identity;
+pub mod jws;
 pub mod keys;
 pub mod messages;
+#[cfg(feature = "oid4vci")]
 pub mod oid4vci;
 pub mod scope;
 pub mod store;

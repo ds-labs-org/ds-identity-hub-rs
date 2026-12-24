@@ -10,7 +10,7 @@
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::net::TcpListener;
 
 const SECRET: &str = "operator-secret-for-this-test";
@@ -116,20 +116,23 @@ async fn the_tck_credentials_open_nothing_on_a_configured_hub() {
     );
     assert!(sts(SECRET).await.unwrap().status().is_success());
 
-    let offer = |secret: &'static str| {
-        client
-            .post(format!("{base}/oid4vci/offers"))
-            .basic_auth("tck-client", Some(secret))
-            .json(&json!({}))
-            .send()
-    };
-    assert_eq!(
-        offer("tck-secret").await.unwrap().status(),
-        reqwest::StatusCode::UNAUTHORIZED,
-        "an OID4VCI offer was created with the TCK secret"
-    );
-    assert_eq!(
-        offer(SECRET).await.unwrap().status(),
-        reqwest::StatusCode::CREATED
-    );
+    #[cfg(feature = "oid4vci")]
+    {
+        let offer = |secret: &'static str| {
+            client
+                .post(format!("{base}/oid4vci/offers"))
+                .basic_auth("tck-client", Some(secret))
+                .json(&serde_json::json!({}))
+                .send()
+        };
+        assert_eq!(
+            offer("tck-secret").await.unwrap().status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "an OID4VCI offer was created with the TCK secret"
+        );
+        assert_eq!(
+            offer(SECRET).await.unwrap().status(),
+            reqwest::StatusCode::CREATED
+        );
+    }
 }

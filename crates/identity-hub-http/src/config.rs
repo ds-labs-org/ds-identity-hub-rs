@@ -159,15 +159,18 @@ pub struct Config {
     /// by this service's own DID key (`kid` = its DID URL). `None` (the
     /// default) keeps the Pre-Authorized Code flow anonymous. Wired to
     /// `--oid4vci-client-id`.
+    #[cfg(feature = "oid4vci")]
     pub oid4vci_client_id: Option<String>,
     /// Mounts the Wallet's unauthenticated Credential Offer Endpoint,
     /// `GET /oid4vci/wallet/credential_offer` (see `crate::oid4vci`). Off by
     /// default. Wired to `--oid4vci-offer-endpoint`.
+    #[cfg(feature = "oid4vci")]
     pub oid4vci_offer_endpoint: bool,
     /// Transaction Code that endpoint answers an offer's `tx_code` with,
     /// since nobody is there to type one in. Meant for conformance testing,
     /// where the test issuer's code is known in advance. Wired to
     /// `--oid4vci-offer-tx-code`.
+    #[cfg(feature = "oid4vci")]
     pub oid4vci_offer_tx_code: Option<String>,
     /// Extra PEM trust anchors for this process's outbound TLS (e.g. a test
     /// issuer's private CA), on top of the built-in web roots. Wired to the
@@ -216,8 +219,11 @@ impl Config {
             trusted_issuers_registry: None,
             known_holder_pids: Vec::new(),
             allowed_outbound_hosts: Vec::new(),
+            #[cfg(feature = "oid4vci")]
             oid4vci_client_id: None,
+            #[cfg(feature = "oid4vci")]
             oid4vci_offer_endpoint: false,
+            #[cfg(feature = "oid4vci")]
             oid4vci_offer_tx_code: None,
             extra_root_certs: Vec::new(),
             admin_bind: DEFAULT_ADMIN_BIND

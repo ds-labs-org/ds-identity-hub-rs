@@ -1246,6 +1246,10 @@ proof checks live in `identity-hub-core/src/oid4vci.rs`; routes in
 `identity-hub-http/src/oid4vci.rs`; end-to-end coverage in
 `identity-hub-http/tests/oid4vci.rs`.
 
+All of it is behind the `oid4vci` Cargo feature, on by default (2026-12-25).
+Without it the routes and the `--oid4vci-*` flags are not compiled in
+(`tests/without_oid4vci.rs`).
+
 - **Issuer Service = Credential Issuer, Pre-Authorized Code flow.** The
   Credential Issuer Identifier is the service's base URL; it is its own
   Authorization Server (no `authorization_servers` in its metadata, RFC 8414

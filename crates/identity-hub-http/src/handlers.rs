@@ -15,12 +15,12 @@ use dcp_core::{now_secs, service_endpoint_url, sign_jws};
 #[cfg(feature = "vc11")]
 use identity_hub_core::credential::VC11_CONTEXT;
 use identity_hub_core::credential::{CredentialFormat, JwtCredential, VC2_CONTEXT};
+use identity_hub_core::jws::sign_jws_with_header;
 use identity_hub_core::messages::{
     CredentialContainer, CredentialMessage, CredentialObject, CredentialOfferMessage,
     CredentialRequestMessage, CredentialStatus, IssuerMetadata, PresentationQueryMessage,
     PresentationResponseMessage,
 };
-use identity_hub_core::oid4vci::sign_jws_with_header;
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::{self, StsTokenRequest};
 
@@ -67,7 +67,10 @@ pub fn router(state: Arc<AppState>) -> Router {
     // OID4VCI runs side by side with DCP on the same process: the Issuer
     // Service is also an OID4VCI Credential Issuer, the Credential Service
     // also an OID4VCI Wallet - see `crate::oid4vci`.
-    router = router.merge(crate::oid4vci::routes(&state.config));
+    #[cfg(feature = "oid4vci")]
+    {
+        router = router.merge(crate::oid4vci::routes(&state.config));
+    }
 
     router.with_state(state)
 }

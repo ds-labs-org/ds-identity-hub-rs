@@ -6,6 +6,7 @@
 //! credential redeemed over OID4VCI is then disclosed over DCP's
 //! Presentation API, with no extra step. The rest pin the issuer's and the
 //! wallet's rejection rules one at a time.
+#![cfg(feature = "oid4vci")]
 
 mod common;
 
@@ -13,9 +14,8 @@ use std::sync::Arc;
 
 use identity_hub_core::dcp_core::{self, b64_encode, now_secs};
 use identity_hub_core::identity::ServiceIdentity;
-use identity_hub_core::oid4vci::{
-    PRE_AUTHORIZED_CODE_GRANT, PROOF_JWT_TYP, build_jwt_proof, sign_jws_with_header,
-};
+use identity_hub_core::jws::sign_jws_with_header;
+use identity_hub_core::oid4vci::{PRE_AUTHORIZED_CODE_GRANT, PROOF_JWT_TYP, build_jwt_proof};
 use identity_hub_http::AppState;
 use identity_hub_http::config::{Config, Mode};
 use serde_json::{Value, json};

@@ -41,7 +41,8 @@ struct CommonArgs {
     /// to `localhost:<bind port>`.
     #[arg(long)]
     did_host: Option<String>,
-    /// Client id of the embedded STS and of the OID4VCI operator endpoints.
+    /// Client id of the embedded STS, and of the OID4VCI operator endpoints if
+    /// this build has them.
     #[arg(long, default_value = "tck-client")]
     sts_client_id: String,
     /// Client secret paired with `--sts-client-id`. Required, with no
@@ -113,14 +114,17 @@ struct CommonArgs {
     /// signed with this service's DID key). Unset keeps the pre-authorized
     /// code flow anonymous.
     #[arg(long)]
+    #[cfg(feature = "oid4vci")]
     oid4vci_client_id: Option<String>,
     /// Mount the wallet's unauthenticated Credential Offer Endpoint
     /// (`GET /oid4vci/wallet/credential_offer`). Off by default.
     #[arg(long)]
+    #[cfg(feature = "oid4vci")]
     oid4vci_offer_endpoint: bool,
     /// Transaction Code the Credential Offer Endpoint answers a tx_code
     /// prompt with (conformance testing).
     #[arg(long)]
+    #[cfg(feature = "oid4vci")]
     oid4vci_offer_tx_code: Option<String>,
     /// Extra PEM trust anchor for outbound TLS (may be repeated).
     #[arg(long = "extra-root-cert")]
@@ -227,8 +231,11 @@ impl CommonArgs {
             }),
             known_holder_pids: self.known_holder_pids,
             allowed_outbound_hosts: self.allow_resolve_host,
+            #[cfg(feature = "oid4vci")]
             oid4vci_client_id: self.oid4vci_client_id,
+            #[cfg(feature = "oid4vci")]
             oid4vci_offer_endpoint: self.oid4vci_offer_endpoint,
+            #[cfg(feature = "oid4vci")]
             oid4vci_offer_tx_code: self.oid4vci_offer_tx_code,
             extra_root_certs,
             admin_bind: self.admin_bind,

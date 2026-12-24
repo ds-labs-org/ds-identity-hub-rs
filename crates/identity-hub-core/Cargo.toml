@@ -10,7 +10,7 @@ description = "Domain types for ds-identity-hub-rs: stored credential records, D
 [dependencies]
 ds-dcp-core-rs = { workspace = true }
 p256 = { workspace = true }
-sha2 = "0.10"
+sha2 = { version = "0.10", optional = true }
 identity-hub-graph = { path = "../identity-hub-graph" }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,6 +22,6 @@ chrono = { workspace = true }
 [features]
 default = ["vc11", "oid4vci"]
 # OpenID for Verifiable Credential Issuance, next to DCP.
-oid4vci = []
+oid4vci = ["dep:sha2"]
 # Legacy: VC Data Model 1.1 credentials (the DCP profile `vc11-sl2021/jwt`).
 vc11 = []

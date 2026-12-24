@@ -21,10 +21,11 @@
 use std::collections::BTreeMap;
 
 use dcp_core::{DcpKeyPair, b64_encode, now_secs};
-use p256::ecdsa::{Signature, signature::Signer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::jws::sign_jws_with_header;
 
 /// `grant_type` value of the Pre-Authorized Code flow (section 4.1.1).
 pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
@@ -297,20 +298,6 @@ pub fn well_known_url(issuer: &str, name: &str) -> Result<String, String> {
 }
 
 // ---- Key proofs ----
-
-/// Signs `payload` as a compact ES256 JWS under an arbitrary protected
-/// `header` (`alg` is forced to `ES256`). `dcp_core::sign_jws` only ever
-/// writes `{kid, alg}`, which a key proof cannot use: it needs `typ`.
-pub fn sign_jws_with_header(mut header: Value, payload: &Value, key_pair: &DcpKeyPair) -> String {
-    header["alg"] = json!("ES256");
-    let signing_input = format!(
-        "{}.{}",
-        b64_encode(header.to_string()),
-        b64_encode(payload.to_string())
-    );
-    let signature: Signature = key_pair.signing_key().sign(signing_input.as_bytes());
-    format!("{signing_input}.{}", b64_encode(signature.to_bytes()))
-}
 
 /// Builds the `jwt` key proof a Wallet sends to `credential_issuer`'s
 /// Credential Endpoint (Appendix F.1): `typ` `openid4vci-proof+jwt`, `kid`

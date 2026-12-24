@@ -8,6 +8,7 @@ pub mod config;
 mod handlers;
 pub mod issuer;
 pub mod issuer_config;
+#[cfg(feature = "oid4vci")]
 pub mod oid4vci;
 pub mod outbound;
 pub mod registry_trust;
