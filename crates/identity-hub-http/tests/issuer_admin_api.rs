@@ -1510,8 +1510,8 @@ fn urlencode(value: &str) -> String {
 }
 
 fn decode_list(encoded: &str) -> Vec<u8> {
-    assert!(!encoded.contains('='), "base64url without padding");
-    let gzipped = URL_SAFE_NO_PAD.decode(encoded).expect("base64url");
+    // StatusList2021 says base64, which EDC takes to the letter.
+    let gzipped = STANDARD.decode(encoded).expect("base64, not base64url");
     let mut bytes = Vec::new();
     flate2::read::GzDecoder::new(&gzipped[..])
         .read_to_end(&mut bytes)
