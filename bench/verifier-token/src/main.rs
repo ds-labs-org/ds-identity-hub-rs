@@ -9,8 +9,8 @@
 //! `identity_hub_http::auth::verify_bearer_token` requires the outer
 //! Self-Issued ID Token's `iss`/`sub` to be a `did:web` DID this process can
 //! itself resolve over HTTP (see `crates/identity-hub-http/src/auth.rs`).
-//! The target's own embedded STS only ever signs as its own own
-//! identity - there is no way to make it sign as an arbitrary external
+//! The target's own embedded STS only ever signs as its own identity,
+//! so there is no way to make it sign as an arbitrary external
 //! caller. So this binary generates and *hosts* its own real `did:web`
 //! identities (an "issuer" and a "verifier", exactly the roles
 //! `crates/identity-hub-http/tests/nested_access_token_authentication.rs`
