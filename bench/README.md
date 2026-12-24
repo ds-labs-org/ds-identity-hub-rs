@@ -110,7 +110,7 @@ Ports: 9080 base, 9081 identity API, 9082 credentials/presentation API
 ```
 cargo run --release -p identity-hub-http --bin identity-hub -- \
   credential-service --bind 0.0.0.0:18080 --did-host 127.0.0.1:18080 \
-  --trusted-issuer-did did:web:127.0.0.1%3A18080:sts-party \
+  --trusted-issuer-did did:web:127.0.0.1%3A18080:credential-service \
   --sts-client-secret tck-secret
 ```
 
@@ -125,10 +125,10 @@ change 11): an empty `--trusted-issuer-did` list now means the Storage API
 *every* write with `401`, not "no restriction" as before. `verifier-token`'s
 own seed call (below) authenticates itself with a token minted by the
 target's own embedded STS, so the DID that must be trusted is the target's
-own STS-party identity, deterministically
-`did:web:127.0.0.1%3A<bind port>:sts-party`
+own identity, deterministically
+`did:web:127.0.0.1%3A<bind port>:credential-service`
 (`crates/identity-hub-http/src/state.rs::AppState::new`) - `bench-rust.sh`
-computes this itself as `STS_PARTY_DID`. Outbound request confinement (the
+computes this itself as `HUB_DID`. Outbound request confinement (the
 same hardening's change 10) needs no corresponding flag for this bench
 setup: `verifier-token` hosts its own `did:web` documents on `127.0.0.1`,
 which `identity_hub_http::outbound::OutboundPolicy` already allow-lists
@@ -141,7 +141,7 @@ smoke test before relying on it (see the post-hardening benchmark report in
 `identity_hub_http::auth::verify_bearer_token` requires the outer Self-Issued
 ID Token's `iss`/`sub` to be a `did:web` DID this process can itself resolve
 over HTTP. The target's own embedded STS only ever signs as its own
-`sts_party` identity - there is no way to make it sign as an arbitrary
+identity - there is no way to make it sign as an arbitrary
 external caller the way EDC's dcp-test-env pre-seeds a whole second
 participant for. So `bench/verifier-token` is a small standalone Rust binary
 (its own Cargo workspace - see its `Cargo.toml`'s own comment for why it

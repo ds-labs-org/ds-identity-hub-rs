@@ -9,7 +9,7 @@
 //! `identity_hub_http::auth::verify_bearer_token` requires the outer
 //! Self-Issued ID Token's `iss`/`sub` to be a `did:web` DID this process can
 //! itself resolve over HTTP (see `crates/identity-hub-http/src/auth.rs`).
-//! The target's own embedded STS only ever signs as its own `sts_party`
+//! The target's own embedded STS only ever signs as its own own
 //! identity - there is no way to make it sign as an arbitrary external
 //! caller. So this binary generates and *hosts* its own real `did:web`
 //! identities (an "issuer" and a "verifier", exactly the roles
@@ -332,7 +332,7 @@ async fn mint_handler(State(state): State<Arc<MintState>>) -> Response {
 }
 
 /// Fetches ONE nested Verifiable-Presentation access token from the
-/// target's own STS, bound (`aud`) to our verifier's own DID - the same
+/// target's own STS, bound (`sub`) to our verifier's own DID - the same
 /// shape `identity_hub_core::sts::issue_token` produces for its `token`
 /// claim. This nested token has no `jti`-replay check on the target
 /// (`auth::verify_nested_access_token` never touches `state.seen_jti` - only
