@@ -36,6 +36,8 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::issuer_config::{Attestations, IssuerConfig, MappingDefinition};
+
 /// Maximum number of credential definitions in the catalog.
 pub const MAX_CREDENTIAL_DEFINITIONS: usize = 256;
 /// Maximum number of holder records. A Credential Request from an unknown
@@ -86,12 +88,20 @@ pub enum IssuerError {
     Full(String),
 }
 
+impl std::fmt::Display for IssuerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Invalid(why) | Self::NotFound(why) | Self::Conflict(why) | Self::Full(why)) =
+            self;
+        f.write_str(why)
+    }
+}
+
 // ---- credential definitions ----
 
-/// One entry of the credential catalog. Only `id`, `credentialType`,
-/// `format` and `validity` drive issuance today; the schema, mappings,
-/// rules and attestations are stored and echoed back for console parity
-/// with EDC but not evaluated (see `../../ARCHITECTURE.md`).
+/// One entry of the credential catalog. The schema and the rules are stored
+/// and echoed back for console parity with EDC but not evaluated (see
+/// `../../ARCHITECTURE.md`); what the rest does is in
+/// [`crate::issuer_config`].
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialDefinition {
@@ -101,9 +111,9 @@ pub struct CredentialDefinition {
     pub validity: u64,
     pub json_schema_url: Option<String>,
     pub json_schema: Option<Value>,
-    pub mappings: Vec<Value>,
+    pub mappings: Vec<MappingDefinition>,
     pub rules: Vec<Value>,
-    pub attestations: Vec<Value>,
+    pub attestations: Vec<String>,
     pub created_at: u64,
 }
 
@@ -123,11 +133,11 @@ pub struct CredentialDefinitionInput {
     #[serde(default)]
     pub json_schema: Option<Value>,
     #[serde(default)]
-    pub mappings: Option<Vec<Value>>,
+    pub mappings: Option<Vec<MappingDefinition>>,
     #[serde(default)]
     pub rules: Option<Vec<Value>>,
     #[serde(default)]
-    pub attestations: Option<Vec<Value>>,
+    pub attestations: Option<Vec<String>>,
 }
 
 /// `^[A-Za-z][A-Za-z0-9_.-]*$`, hand-rolled: the credential type ends up in
@@ -141,7 +151,11 @@ fn valid_credential_type(value: &str) -> bool {
 
 impl CredentialDefinitionInput {
     /// Validates per the contract and builds the stored definition.
-    pub fn into_definition(self, created_at: u64) -> Result<CredentialDefinition, IssuerError> {
+    pub fn into_definition(
+        self,
+        known: &Attestations,
+        created_at: u64,
+    ) -> Result<CredentialDefinition, IssuerError> {
         if self.id.trim().is_empty() {
             return Err(IssuerError::Invalid("id must not be empty".into()));
         }
@@ -161,6 +175,9 @@ impl CredentialDefinitionInput {
             Some(v) if v > 0 => v as u64,
             Some(_) => return Err(IssuerError::Invalid("validity must be > 0".into())),
         };
+        let mappings = self.mappings.unwrap_or_default();
+        let attestations = self.attestations.unwrap_or_default();
+        known.check(&attestations, &mappings)?;
         Ok(CredentialDefinition {
             id: self.id,
             credential_type: self.credential_type,
@@ -168,40 +185,24 @@ impl CredentialDefinitionInput {
             validity,
             json_schema_url: self.json_schema_url,
             json_schema: self.json_schema,
-            mappings: self.mappings.unwrap_or_default(),
+            mappings,
             rules: self.rules.unwrap_or_default(),
-            attestations: self.attestations.unwrap_or_default(),
+            attestations,
             created_at,
         })
     }
 }
 
-/// The catalog, in insertion order (what `/metadata` lists, seeded entry
-/// first).
+/// The catalog, in insertion order (what `/metadata` lists, configured
+/// entries first).
 pub struct DefinitionCatalog {
     definitions: Vec<CredentialDefinition>,
 }
 
 impl DefinitionCatalog {
-    /// Seeds `membership-credential` / `MembershipCredential` - the one type
-    /// this hub hardcoded before the catalog existed, so the DCP TCK and the
-    /// OID4VCI tests see exactly what they saw before.
-    pub fn seeded(now: u64) -> Self {
-        let seed = CredentialDefinitionInput {
-            id: "membership-credential".into(),
-            credential_type: "MembershipCredential".into(),
-            format: None,
-            validity: None,
-            json_schema_url: None,
-            json_schema: None,
-            mappings: None,
-            rules: None,
-            attestations: None,
-        }
-        .into_definition(now)
-        .expect("the seeded definition is valid");
+    pub fn configured(config: &IssuerConfig, now: u64) -> Self {
         Self {
-            definitions: vec![seed],
+            definitions: config.definitions(now),
         }
     }
 

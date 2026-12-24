@@ -2,6 +2,8 @@ use std::net::SocketAddr;
 
 use identity_hub_core::scope::DEFAULT_SCOPE_PATTERN;
 
+use crate::issuer_config::IssuerConfig;
+
 /// Which of the two roles this process boots as. A Credential Service has
 /// both VPP and CIP obligations; a minimal Issuer Service has CIP
 /// obligations only - see `../../ARCHITECTURE.md` and the real
@@ -184,6 +186,8 @@ pub struct Config {
     pub participant_context_id: String,
     /// `--holder-approval`: see [`HolderApproval`].
     pub holder_approval: HolderApproval,
+    /// The credentials the Issuer Service issues (`--issuer-config`).
+    pub issuer: IssuerConfig,
 }
 
 impl Config {
@@ -222,6 +226,7 @@ impl Config {
             admin_token: None,
             participant_context_id: DEFAULT_PARTICIPANT_CONTEXT_ID.to_string(),
             holder_approval: HolderApproval::Auto,
+            issuer: IssuerConfig::default(),
         }
     }
 
