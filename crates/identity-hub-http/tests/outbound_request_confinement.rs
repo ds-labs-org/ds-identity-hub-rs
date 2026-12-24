@@ -78,8 +78,8 @@ const NO_TIMEOUT_BUDGET: Duration = Duration::from_secs(20);
 const DELIVERY_BUDGET: Duration = Duration::from_secs(10);
 
 /// Boots this crate's real server on an ephemeral loopback port, with its
-/// own `did:web` host pinned to that same port so both `state.identity` and
-/// `state.sts_party` are genuinely resolvable by the service's own `reqwest`
+/// own `did:web` host pinned to that same port so `state.identity`
+/// is genuinely resolvable by the service's own `reqwest`
 /// client - the same pattern `nested_token_authorization.rs` establishes.
 async fn spawn_service(mode: Mode) -> (Arc<AppState>, String) {
     let listener = TcpListener::bind("127.0.0.1:0")

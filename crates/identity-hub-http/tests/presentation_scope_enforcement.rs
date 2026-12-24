@@ -51,11 +51,7 @@ use tokio::net::TcpListener;
 /// ephemeral loopback port - the same shape `si_token_validation.rs` and
 /// `storage_offer_auth.rs` already establish. The listener is bound
 /// *before* `Config::for_test` so the real ephemeral port can be threaded
-/// into it as `bind_addr` (`AppState::new` derives `state.sts_party`'s own
-/// `did:web` host from `bind_addr`'s port) - required since
-/// `nested_access_token_authentication.rs`'s fix made `state.sts_party`'s
-/// DID genuinely resolved over real HTTP (to verify a nested access
-/// token's signature), not just compared as an opaque string.
+/// into it as `bind_addr` and as the host of its DID.
 async fn spawn_credential_service() -> (Arc<AppState>, String) {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -149,25 +145,21 @@ fn seed_both_credential_types(state: &AppState) {
 /// Mints a nested Verifiable-Presentation access token exactly the shape
 /// this bootstrap's own embedded STS (`identity_hub_core::sts::issue_token`)
 /// produces for its `token` claim when `bearer_access_scope` is requested -
-/// signed by the STS-party identity, `scope` set to whatever was granted
+/// signed by the participant's own identity, `scope` set to whatever was granted
 /// (space-delimited when more than one, per `SecureTokenServerImpl`'s own
 /// `String.join(" ", scopes)` in the real TCK - RFC 6749 ยง3.3's own
-/// scope-string convention), and `aud` bound to `bound_to_did` - the party
-/// this grant is actually for (matches the real TCK's own
-/// `SecureTokenServerImpl.obtainReadToken`, which always requests the
-/// nested token's `aud` set to whichever party will present it - see
-/// `nested_access_token_authentication.rs`'s module doc for the full
-/// decompiled trace). Since `presentation_query_rejects_a_nested_token_forwarded_to_a_different_party`
+/// scope-string convention), and `sub` bound to `bound_to_did` - the party
+/// this grant is actually for. Since `presentation_query_rejects_a_nested_token_forwarded_to_a_different_party`
 /// (that module) now enforces this binding, every caller here must pass its
 /// own DID.
 fn mint_granted_access_token(state: &AppState, bound_to_did: &str, granted_scope: &str) -> String {
     let now = dcp_core::now_secs();
     sign(
-        &state.sts_party,
+        &state.identity,
         json!({
-            "iss": state.sts_party.own_did(),
-            "sub": state.sts_party.own_did(),
-            "aud": bound_to_did,
+            "iss": state.identity.own_did(),
+            "sub": bound_to_did,
+            "aud": state.identity.own_did(),
             "scope": granted_scope,
             "iat": now,
             "exp": now + 300,

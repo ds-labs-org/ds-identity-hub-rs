@@ -83,7 +83,7 @@ const MEMBERSHIP_MARKER: &str = "membership-vc-jws";
 
 /// Boots this crate's real Credential Service on an ephemeral loopback port,
 /// with its own `did:web` host pinned to that same port so both
-/// `state.identity` and `state.sts_party` are genuinely resolvable by the
+/// `state.identity` is genuinely resolvable by the
 /// service's own `reqwest` client - the same pattern
 /// `nested_access_token_authentication.rs` establishes.
 async fn spawn_credential_service() -> (Arc<AppState>, String) {
@@ -283,7 +283,7 @@ async fn presentation_query_rejects_a_nested_token_self_signed_by_an_untrusted_p
         json!({
             "iss": attacker.own_did(),
             "sub": attacker.own_did(),
-            "aud": attacker.own_did(),
+            "aud": state.identity.own_did(),
             "scope": MEMBERSHIP_SCOPE,
             "iat": now,
             "exp": now + 300,
@@ -398,7 +398,7 @@ async fn a_nested_token_from_this_hubs_own_sts_is_verified_without_fetching_its_
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let counter = Arc::clone(&counter);
             async move {
-                if request.uri().path() == "/sts-party/did.json" {
+                if request.uri().path() == "/credential-service/did.json" {
                     counter.fetch_add(1, Ordering::SeqCst);
                 }
                 next.run(request).await
@@ -439,7 +439,7 @@ async fn a_nested_token_from_this_hubs_own_sts_is_verified_without_fetching_its_
     assert_eq!(
         fetches.load(Ordering::SeqCst),
         0,
-        "the hub fetched its own STS party's DID document over HTTP to verify a token it \
+        "the hub fetched its own DID document over HTTP to verify a token it \
          signed itself - with --insecure-http false that is https://127.0.0.1:<port>/, which \
          nothing serves"
     );
