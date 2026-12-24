@@ -12,6 +12,8 @@
 //! Real HTTP on loopback: the parties host genuine `did:web` documents and
 //! sign genuine ES256 tokens and credentials.
 
+mod common;
+
 use std::sync::Arc;
 
 use axum::routing::get;
@@ -58,25 +60,19 @@ async fn spawn_credential_service(trusted: &ServiceIdentity) -> (Arc<AppState>, 
     (state, format!("http://{addr}"))
 }
 
-/// A MembershipCredential JWT signed by `issuer`, bound to `subject`, with
-/// `exp` relative to now.
-fn vc(issuer: &ServiceIdentity, subject: &str, exp_from_now: i64) -> String {
+/// A MembershipCredential JWT of VC 2.0, or of VC 1.1 if `legacy`, signed by
+/// `issuer`, bound to `subject`, with its end relative to now.
+fn vc(legacy: bool, issuer: &ServiceIdentity, subject: &str, exp_from_now: i64) -> String {
     let now = now_secs() as i64;
+    let mut payload = common::vc2(issuer.own_did(), subject, "MembershipCredential");
+    payload["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    if legacy {
+        payload["@context"] = json!(["https://www.w3.org/2018/credentials/v1"]);
+        payload = json!({"iss": issuer.own_did(), "sub": subject, "nbf": now - 60, "vc": payload});
+    }
+    payload["exp"] = json!(now + exp_from_now);
     sign_jws(
-        &json!({
-            "iss": issuer.own_did(),
-            "sub": subject,
-            "iat": now - 60,
-            "nbf": now - 60,
-            "exp": now + exp_from_now,
-            "jti": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            "vc": {
-                "@context": ["https://www.w3.org/2018/credentials/v1"],
-                "type": ["VerifiableCredential", "MembershipCredential"],
-                "issuer": issuer.own_did(),
-                "credentialSubject": {"id": subject},
-            },
-        }),
+        &payload,
         &issuer.key_pair.signing_key(),
         issuer.own_key_id(),
     )
@@ -129,19 +125,21 @@ async fn deliver_labelled(
         .as_u16()
 }
 
-#[tokio::test]
-async fn the_storage_api_refuses_credentials_it_should_not_hold() {
+async fn the_storage_api_refuses_credentials_it_should_not_hold(legacy: bool) {
     let issuer = spawn_party("issuer").await;
     let rogue = spawn_party("rogue").await;
     let (state, base) = spawn_credential_service(&issuer).await;
     let me = state.identity.own_did().to_string();
 
     for (case, payload) in [
-        ("signed by an untrusted issuer", vc(&rogue, &me, 3600)),
-        ("already expired", vc(&issuer, &me, -3600)),
+        (
+            "signed by an untrusted issuer",
+            vc(legacy, &rogue, &me, 3600),
+        ),
+        ("already expired", vc(legacy, &issuer, &me, -3600)),
         (
             "bound to another holder",
-            vc(&issuer, "did:web:somebody-else.example", 3600),
+            vc(legacy, &issuer, "did:web:somebody-else.example", 3600),
         ),
     ] {
         assert_eq!(
@@ -159,7 +157,7 @@ async fn the_storage_api_refuses_credentials_it_should_not_hold() {
     );
 
     assert_eq!(
-        deliver(&base, &me, &issuer, &vc(&issuer, &me, 3600)).await,
+        deliver(&base, &me, &issuer, &vc(legacy, &issuer, &me, 3600)).await,
         200,
         "a valid credential is still stored"
     );
@@ -171,13 +169,12 @@ async fn the_storage_api_refuses_credentials_it_should_not_hold() {
 /// labelled DataProcessorCredential is stored, the registry is asked about
 /// the label, and a verifier asking for a DataProcessorCredential is handed
 /// a MembershipCredential.
-#[tokio::test]
-async fn a_credential_is_stored_only_under_a_type_it_has() {
+async fn a_credential_is_stored_only_under_a_type_it_has(legacy: bool) {
     let issuer = spawn_party("issuer").await;
     let (state, base) = spawn_credential_service(&issuer).await;
     let me = state.identity.own_did().to_string();
 
-    let membership = vc(&issuer, &me, 3600);
+    let membership = vc(legacy, &issuer, &me, 3600);
     assert_eq!(
         deliver_labelled(&base, &me, &issuer, &membership, "DataProcessorCredential").await,
         400,
@@ -200,13 +197,12 @@ async fn a_credential_is_stored_only_under_a_type_it_has() {
 /// Credentials already in the store (stored before this check existed, or
 /// expired since) are not presented once expired, and a credential stored
 /// twice is presented once.
-#[tokio::test]
-async fn a_presentation_leaves_out_expired_and_repeated_credentials() {
+async fn a_presentation_leaves_out_expired_and_repeated_credentials(legacy: bool) {
     let issuer = spawn_party("issuer").await;
     let (state, base) = spawn_credential_service(&issuer).await;
     let me = state.identity.own_did().to_string();
-    let valid = vc(&issuer, &me, 3600);
-    let expired = vc(&issuer, &me, -3600);
+    let valid = vc(legacy, &issuer, &me, 3600);
+    let expired = vc(legacy, &issuer, &me, -3600);
     let container = |payload: &str| CredentialContainer {
         credential_type: "MembershipCredential".into(),
         payload: json!(payload),
@@ -249,10 +245,45 @@ async fn a_presentation_leaves_out_expired_and_repeated_credentials() {
         .unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    let (_, _, vp) = decode_jws_unverified(body["presentation"][0].as_str().unwrap()).unwrap();
+    let presentations = body["presentation"].as_array().unwrap();
+    assert_eq!(presentations.len(), 1);
+    let read = |jws: &str| decode_jws_unverified(jws).unwrap().2;
+    let presentation = read(presentations[0].as_str().unwrap());
+    let (vp, presented) = if legacy {
+        (&presentation["vp"], json!([valid]))
+    } else {
+        let enveloped = json!([{
+            "@context": "https://www.w3.org/ns/credentials/v2",
+            "id": format!("data:application/vc+jwt,{valid}"),
+            "type": "EnvelopedVerifiableCredential",
+        }]);
+        (&presentation, enveloped)
+    };
     assert_eq!(
-        vp["vp"]["verifiableCredential"],
-        json!([valid]),
+        vp["verifiableCredential"], presented,
         "only the valid credential, once"
     );
+}
+
+macro_rules! for_each_data_model {
+    ($($test:ident)*) => {
+        mod vc20 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(false).await
+            })*
+        }
+        #[cfg(feature = "vc11")]
+        mod vc11 {
+            $(#[tokio::test]
+            async fn $test() {
+                super::$test(true).await
+            })*
+        }
+    };
+}
+for_each_data_model! {
+    the_storage_api_refuses_credentials_it_should_not_hold
+    a_credential_is_stored_only_under_a_type_it_has
+    a_presentation_leaves_out_expired_and_repeated_credentials
 }

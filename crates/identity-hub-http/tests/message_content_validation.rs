@@ -30,6 +30,8 @@
 //! this file's own subject, it is what makes the Storage/Offer APIs
 //! reachable at all so the six content checks can be exercised.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -191,20 +193,7 @@ fn genuine_credential_container(
     issuer: &ServiceIdentity,
     subject_did: &str,
 ) -> Value {
-    let now = dcp_core::now_secs();
-    let vc_payload = json!({
-        "iss": issuer.own_did(),
-        "sub": subject_did,
-        "vc": {
-            "@context": ["https://www.w3.org/2018/credentials/v1"],
-            "type": ["VerifiableCredential", credential_type],
-            "credentialSubject": {"id": subject_did},
-        },
-        "iat": now,
-        "nbf": now,
-        "exp": now + 300,
-        "jti": uuid::Uuid::new_v4().to_string(),
-    });
+    let vc_payload = common::vc2(issuer.own_did(), subject_did, credential_type);
     let jws = sign(issuer, vc_payload);
     json!({"credentialType": credential_type, "format": "jwt", "payload": jws})
 }
@@ -222,20 +211,7 @@ fn forged_credential_container(
     actual_signer: &ServiceIdentity,
     subject_did: &str,
 ) -> Value {
-    let now = dcp_core::now_secs();
-    let vc_payload = json!({
-        "iss": claimed_issuer.own_did(),
-        "sub": subject_did,
-        "vc": {
-            "@context": ["https://www.w3.org/2018/credentials/v1"],
-            "type": ["VerifiableCredential", credential_type],
-            "credentialSubject": {"id": subject_did},
-        },
-        "iat": now,
-        "nbf": now,
-        "exp": now + 300,
-        "jti": uuid::Uuid::new_v4().to_string(),
-    });
+    let vc_payload = common::vc2(claimed_issuer.own_did(), subject_did, credential_type);
     let bogus_kid = format!("{}#not-a-real-key", claimed_issuer.own_did());
     let jws = dcp_core::sign_jws(
         &vc_payload,

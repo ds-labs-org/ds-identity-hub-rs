@@ -55,15 +55,16 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use dcp_core::{Jwk, find_verifying_key, jwk_to_verifying_key, now_secs, resolve_did};
+use identity_hub_core::credential::{CredentialFormat, JwtCredential};
 use identity_hub_core::messages::CredentialContainer;
 use identity_hub_core::oid4vci::{
     AUTHORIZATION_SERVER_WELL_KNOWN, AuthorizationServerMetadata, CLIENT_ASSERTION_TYPE_JWT_BEARER,
     CREDENTIAL_ISSUER_WELL_KNOWN, CREDENTIAL_OFFER_SCHEME, CredentialConfiguration,
     CredentialDefinition, CredentialIssuerMetadata, CredentialOffer, CredentialRequest,
-    CredentialResponse, ErrorResponse, FORMAT_JWT_VC_JSON, IssuedCredential, NonceResponse,
-    OfferGrants, PRE_AUTHORIZED_CODE_GRANT, PreAuthorizedCodeGrant, ProofKey, ProofKeyRef,
-    TokenResponse, TxCodeDescription, build_client_assertion, build_dpop_proof,
-    build_jwt_proof_for_client, inspect_jwt_proof, well_known_url,
+    CredentialResponse, ErrorResponse, IssuedCredential, NonceResponse, OfferGrants,
+    PRE_AUTHORIZED_CODE_GRANT, PreAuthorizedCodeGrant, ProofKey, ProofKeyRef, TokenResponse,
+    TxCodeDescription, build_client_assertion, build_dpop_proof, build_jwt_proof_for_client,
+    inspect_jwt_proof, well_known_url,
 };
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::constant_time_eq;
@@ -75,7 +76,7 @@ use crate::issuer::{
 };
 use crate::registry_trust::check_issuer;
 use crate::state::AppState;
-use crate::validation::verify_credential_proofs;
+use crate::validation::{CLOCK_SKEW_SECS, verify_credential_proofs};
 
 /// Capacity of each issuer-side table - same order of magnitude, and same
 /// reasoning, as `state::MAX_TRACKED_REQUESTS`.
@@ -316,7 +317,7 @@ fn configurations_supported(
             (
                 definition.id.clone(),
                 CredentialConfiguration {
-                    format: FORMAT_JWT_VC_JSON.to_string(),
+                    format: definition.format.oid4vci().to_string(),
                     scope: Some(credential_type.clone()),
                     cryptographic_binding_methods_supported: vec![
                         "did:web".to_string(),
@@ -836,7 +837,7 @@ fn record_and_mint(
             "too many credential requests in flight",
         ));
     }
-    let minted = mint_credential(state, definition, holder_did, subject, Some(index));
+    let minted = mint_credential(state, definition, holder_did, subject, index);
     state
         .issued
         .lock()
@@ -848,7 +849,7 @@ fn record_and_mint(
             holder_id,
             holder_did: holder_did.to_string(),
             issuance_process_id: process_id,
-            format: definition.format.clone(),
+            format: definition.format,
             issued_at: minted.issued_at,
             expires_at: minted.expires_at,
             status: CredentialRecordStatus::Active,
@@ -1303,19 +1304,25 @@ pub async fn redeem(
                     "credential response carried no credential".to_string(),
                 ));
             }
-            if configuration.format != FORMAT_JWT_VC_JSON {
+            let presentable = CredentialFormat::ALL.iter().map(|f| f.oid4vci());
+            if !presentable
+                .clone()
+                .any(|format| format == configuration.format)
+            {
                 not_stored.push(NotStoredCredential {
                     credential_configuration_id: config_id.clone(),
                     format: configuration.format.clone(),
                     count: credentials.len(),
                     reason: format!(
-                        "only {FORMAT_JWT_VC_JSON} credentials can be presented over DCP"
+                        "only {} credentials can be presented over DCP",
+                        presentable.collect::<Vec<_>>().join(" and ")
                     ),
                 });
                 continue;
             }
             for credential in credentials {
-                let credential_type = accept_issued_credential(state, &credential, own_did).await?;
+                let (credential_type, format) =
+                    accept_issued_credential(state, &credential, own_did).await?;
                 stored.push(RedeemedCredential {
                     credential_configuration_id: config_id.clone(),
                     credential_type: credential_type.clone(),
@@ -1323,7 +1330,7 @@ pub async fn redeem(
                 containers.push(CredentialContainer {
                     credential_type,
                     payload: credential,
-                    format: FORMAT_JWT_VC_JSON.to_string(),
+                    format: format.profile().to_string(),
                 });
             }
         }
@@ -1453,12 +1460,12 @@ impl ResourceClient<'_> {
 /// when one is configured, else on the trusted-issuer allow-list), and -
 /// specific to a wallet
 /// pulling for itself - bound to this Credential Service's own DID.
-/// Returns the credential type to file it under.
+/// Returns the credential type to file it under, and its format.
 async fn accept_issued_credential(
     state: &AppState,
     credential: &Value,
     own_did: &str,
-) -> Result<String, WalletError> {
+) -> Result<(String, CredentialFormat), WalletError> {
     let jws = credential
         .as_str()
         .ok_or_else(|| WalletError::Rejected("credential is not a JWT string".to_string()))?;
@@ -1466,25 +1473,21 @@ async fn accept_issued_credential(
         dcp_core::decode_jws_unverified(jws).map_err(|e| WalletError::Rejected(e.to_string()))?;
     // The type it will be filed under, which the registry (when configured)
     // must trust its issuer for.
-    let credential_type = payload
-        .pointer("/vc/type")
-        .and_then(Value::as_array)
-        .and_then(|types| {
-            types
-                .iter()
-                .filter_map(Value::as_str)
-                .rfind(|t| *t != "VerifiableCredential")
-        })
+    let read = JwtCredential::read(&payload).map_err(WalletError::Rejected)?;
+    let credential_type = read
+        .types()
+        .into_iter()
+        .rfind(|t| *t != "VerifiableCredential")
         .map(str::to_string)
-        .ok_or_else(|| WalletError::Rejected("credential has no specific vc.type".to_string()))?;
-    let iss = payload.get("iss").and_then(Value::as_str).unwrap_or("");
+        .ok_or_else(|| WalletError::Rejected("credential has no specific type".to_string()))?;
+    let iss = read.issuer().map_err(WalletError::Rejected)?;
     check_issuer(state, iss, std::slice::from_ref(&credential_type))
         .await
         .map_err(|e| WalletError::Rejected(e.to_string()))?;
     let probe = CredentialContainer {
         credential_type: String::new(),
         payload: credential.clone(),
-        format: FORMAT_JWT_VC_JSON.to_string(),
+        format: read.format.profile().to_string(),
     };
     verify_credential_proofs(
         &state.http,
@@ -1494,22 +1497,17 @@ async fn accept_issued_credential(
     )
     .await
     .map_err(|e| WalletError::Rejected(e.to_string()))?;
-    let subject = payload.get("sub").and_then(Value::as_str).or_else(|| {
-        payload
-            .pointer("/vc/credentialSubject/id")
-            .and_then(Value::as_str)
-    });
-    if subject != Some(own_did) {
+    if let Some(subject) = read.foreign_subject(own_did) {
         return Err(WalletError::Rejected(format!(
-            "credential is bound to {subject:?}, not to this Credential Service ({own_did})"
+            "credential is bound to '{subject}', not to this Credential Service ({own_did})"
         )));
     }
-    if let Some(exp) = payload.get("exp").and_then(Value::as_u64)
-        && exp <= now_secs()
-    {
-        return Err(WalletError::Rejected("credential has expired".to_string()));
+    if !read.is_valid_at(now_secs(), CLOCK_SKEW_SECS) {
+        return Err(WalletError::Rejected(
+            "credential is outside its validity period".to_string(),
+        ));
     }
-    Ok(credential_type)
+    Ok((credential_type, read.format))
 }
 
 #[cfg(test)]

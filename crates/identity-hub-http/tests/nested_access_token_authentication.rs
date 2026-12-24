@@ -44,6 +44,8 @@
 //! Identity Hub has it, must equal the outer envelope's `sub`) - any failure now rejects the whole request
 //! (`401`), rather than silently degrading to unrestricted access.
 
+mod common;
+
 use std::sync::Arc;
 
 use identity_hub_core::identity::ServiceIdentity;
@@ -131,7 +133,7 @@ fn sign(identity: &ServiceIdentity, payload: Value) -> String {
 fn container(credential_type: &str, marker: &str) -> CredentialContainer {
     CredentialContainer {
         credential_type: credential_type.to_string(),
-        payload: json!(marker),
+        payload: json!(common::marked_credential(marker)),
         format: "jwt".to_string(),
     }
 }
@@ -341,13 +343,7 @@ async fn presentation_query_without_a_nested_token_discloses_nothing() {
     }
     assert!(status.is_success(), "unexpected status {status}");
     let body: Value = response.json().await.expect("response is JSON");
-    let vp_jws = body["presentation"][0]
-        .as_str()
-        .expect("presentation entry is a JWS string");
-    let (_, _, vp_payload) = dcp_core::decode_jws_unverified(vp_jws).expect("valid VP JWS");
-    let credentials = vp_payload["vp"]["verifiableCredential"]
-        .as_array()
-        .expect("verifiableCredential array");
+    let credentials = common::returned_markers(&body);
     assert!(
         credentials.is_empty(),
         "a bare outer envelope carries no verifiable grant, so it must disclose nothing - \

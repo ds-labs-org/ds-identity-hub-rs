@@ -1,8 +1,8 @@
 //! The DCP profile `vc20-bssl/jwt`: VC Data Model 2.0 credentials secured
 //! with JOSE (the JWT payload is the credential), revoked through a
-//! Bitstring Status List, and presented in enveloped presentations. The
-//! shapes are EDC 1.0.0's (`JoseVcdm20CredentialGenerator`,
-//! `JwtEnvelopedPresentationGenerator`, `StatusListType`).
+//! Bitstring Status List, and presented enveloped. The shapes are those
+//! of EDC 1.0.0 (`JoseVcdm20CredentialGenerator`, `StatusListType`) and the DCP
+//! TCK (`Vc20JosePresentationGenerator`).
 //!
 //! An Issuer Service and a Credential Service of this hub talk over real
 //! HTTP on loopback.
@@ -26,7 +26,6 @@ use tokio::net::TcpListener;
 const VC2: &str = "https://www.w3.org/ns/credentials/v2";
 const EXTRA_CONTEXT: &str = "https://example.org/membership/v1";
 const VC_ENVELOPE: &str = "data:application/vc+jwt,";
-const VP_ENVELOPE: &str = "data:application/vp+jwt,";
 
 fn issuer_config() -> IssuerConfig {
     let mappings =
@@ -187,24 +186,17 @@ async fn present(wallet: &Service, types: &[&str]) -> Vec<String> {
     serde_json::from_value(body["presentation"].clone()).unwrap()
 }
 
-/// Checks an enveloped presentation of `wallet` and returns its credentials.
-fn open_enveloped(wallet: &Service, presentation: &str) -> Vec<String> {
-    let check = |jws: &str| {
-        let (header, payload) = wallet.verify(jws);
-        assert_eq!(header["typ"], json!("vp+jwt"));
-        assert_eq!(payload["@context"], json!([VC2]));
-        assert_eq!(payload["iss"], json!(wallet.did()));
-        assert_eq!(payload["aud"], json!(wallet.did()), "the caller");
-        assert!(payload["exp"].as_u64().unwrap() > now_secs());
-        assert!(payload.get("vp").is_none(), "VC-JOSE-COSE forbids it");
-        payload
-    };
-    let envelope = check(presentation);
-    assert_eq!(envelope["type"], json!("EnvelopedVerifiablePresentation"));
-    let inner = envelope["id"].as_str().unwrap();
-    let vp = check(inner.strip_prefix(VP_ENVELOPE).expect("a vp+jwt data URL"));
-    assert_eq!(vp["type"], json!("VerifiablePresentation"));
+/// Checks a VC 2.0 presentation of `wallet` and returns its credentials.
+fn open(wallet: &Service, presentation: &str) -> Vec<String> {
+    let (header, vp) = wallet.verify(presentation);
+    assert_eq!(header["typ"], json!("vp+jwt"));
+    assert!(vp.get("vp").is_none(), "VC-JOSE-COSE forbids it");
+    assert_eq!(vp["@context"], json!([VC2]));
+    assert_eq!(vp["type"], json!(["VerifiablePresentation"]));
     assert_eq!(vp["holder"], json!(wallet.did()));
+    assert_eq!(vp["iss"], json!(wallet.did()));
+    assert_eq!(vp["aud"], json!(wallet.did()), "the caller");
+    assert!(vp["exp"].as_u64().unwrap() > now_secs());
     vp["verifiableCredential"]
         .as_array()
         .unwrap()
@@ -238,7 +230,7 @@ async fn a_vc_2_0_credential_is_issued_stored_and_presented() {
 
     let presentations = present(&wallet, &["MembershipCredential"]).await;
     assert_eq!(presentations.len(), 1);
-    let credentials = open_enveloped(&wallet, &presentations[0]);
+    let credentials = open(&wallet, &presentations[0]);
     assert_eq!(credentials.len(), 1);
 
     let (header, vc) = issuer.verify(&credentials[0]);
@@ -347,7 +339,7 @@ async fn credentials_of_both_data_models_are_presented_separately() {
     assert_eq!(legacy.len(), 1);
     let (_, vc) = issuer.verify(legacy[0].as_str().unwrap());
     assert_eq!(vc["vc"]["type"][1], json!("LegacyCredential"));
-    let current = open_enveloped(&wallet, &presentations[1]);
+    let current = open(&wallet, &presentations[1]);
     assert_eq!(current.len(), 1);
     let (_, vc) = issuer.verify(&current[0]);
     assert_eq!(vc["type"][1], json!("MembershipCredential"));
@@ -539,7 +531,7 @@ async fn a_vc_2_0_credential_is_redeemed_over_oid4vci() {
         json!([{"credential_configuration_id": "v2", "credential_type": "MembershipCredential"}])
     );
     let presentations = present(&wallet, &["MembershipCredential"]).await;
-    assert_eq!(open_enveloped(&wallet, &presentations[0]).len(), 1);
+    assert_eq!(open(&wallet, &presentations[0]).len(), 1);
 }
 
 #[tokio::test]

@@ -21,10 +21,6 @@ use serde_json::Value;
 /// The DCP JSON-LD `@context` URI (`base.protocol.md`, "The Decentralized
 /// Claims Protocol Context").
 pub const DCP_CONTEXT: &str = "https://w3id.org/dspace-dcp/v1.0/dcp.jsonld";
-/// `@context` for a W3C Verifiable Presentation/Credential, as embedded in
-/// the `vp`/`vc` claim of a signed JWS (see `build_presentation`/the
-/// Verifiable Presentation Protocol's presentation validation rules).
-pub const VC_CONTEXT: &str = "https://www.w3.org/2018/credentials/v1";
 
 fn dcp_context() -> Vec<String> {
     vec![DCP_CONTEXT.to_string()]

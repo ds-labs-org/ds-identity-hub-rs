@@ -44,7 +44,7 @@
 //! guard that the opt-in mechanism the TCK depends on keeps working
 //! unchanged. Likewise for (b): the TCK's own `CredentialFormat` enum has
 //! exactly two constants, `VC1_0_JWT` (`vc11-sl2021/jwt`) and `VC2_0_JOSE`
-//! (`vc20-bssl/jwt`), and only `VC1_0_JWT` is ever used by the two
+//! (`vc20-bssl/jwt`), and only `VC1_0_JWT` was then used by the two
 //! Credential-Service test packages this bootstrap runs (verified by
 //! unpacking `/app/tck-runtime.jar` out of the real image and grepping the
 //! classes, not guessed) - every format label the TCK actually puts on the
@@ -57,6 +57,8 @@
 //! boots the **real binary** with no allow-list flags at all, so the
 //! shipped CLI default is pinned rather than a library-level stand-in for
 //! it.
+
+mod common;
 
 use std::net::SocketAddr;
 use std::process::{Child, Command, Stdio};
@@ -226,23 +228,8 @@ fn bearer_token(caller: &ServiceIdentity, aud: &str) -> String {
 const SERVICE_DID: &str = "did:web:localhost%3A0:credential-service";
 
 fn verifiable_credential_container(issuer: &ServiceIdentity, format: &str) -> Value {
-    let now = dcp_core::now_secs();
-    let jws = sign(
-        issuer,
-        json!({
-            "iss": issuer.own_did(),
-            "sub": SERVICE_DID,
-            "vc": {
-                "@context": ["https://www.w3.org/2018/credentials/v1"],
-                "type": ["VerifiableCredential", "MembershipCredential"],
-                "credentialSubject": {"id": SERVICE_DID},
-            },
-            "iat": now,
-            "nbf": now,
-            "exp": now + 300,
-            "jti": uuid::Uuid::new_v4().to_string(),
-        }),
-    );
+    let vc = common::vc2(issuer.own_did(), SERVICE_DID, "MembershipCredential");
+    let jws = sign(issuer, vc);
     json!({"credentialType": "MembershipCredential", "format": format, "payload": jws})
 }
 
@@ -458,32 +445,54 @@ async fn storage_write_still_accepts_a_genuinely_verifiable_jwt_credential() {
     assert_eq!(state.store.all().len(), 1);
 }
 
-/// Compatibility guard for the real TCK's own format label: its
-/// `CredentialFormat` enum's only Credential-Service-side constant is
-/// `VC1_0_JWT` (profile string `vc11-sl2021/jwt`) - both spellings contain
-/// `jwt`, so whichever of the two it serializes must stay on the verified,
-/// accepted path. Green before and after; this is the test that says the
-/// fix for (b) may not simply narrow the accepted set to the literal
-/// string `"jwt"`.
+#[cfg(feature = "vc11")]
+fn vc11_container(issuer: &ServiceIdentity, format: &str) -> Value {
+    let now = dcp_core::now_secs();
+    let jws = sign(
+        issuer,
+        json!({
+            "iss": issuer.own_did(),
+            "sub": SERVICE_DID,
+            "vc": {
+                "@context": ["https://www.w3.org/2018/credentials/v1"],
+                "type": ["VerifiableCredential", "MembershipCredential"],
+                "credentialSubject": {"id": SERVICE_DID},
+            },
+            "iat": now,
+            "nbf": now,
+            "exp": now + 300,
+            "jti": uuid::Uuid::new_v4().to_string(),
+        }),
+    );
+    json!({"credentialType": "MembershipCredential", "format": format, "payload": jws})
+}
+
+/// Compatibility guard for the real TCK's own format labels (the names and
+/// profile strings of its `CredentialFormat` enum): each must stay on the
+/// verified, accepted path.
 #[tokio::test]
-async fn storage_write_still_accepts_the_tck_s_own_jwt_format_label() {
+async fn storage_write_accepts_the_tck_s_own_jwt_format_labels() {
     let issuer = spawn_caller_identity("issuer").await;
     let (state, base) = spawn_credential_service(vec![issuer.own_did().to_string()]).await;
 
-    for label in ["VC1_0_JWT", "vc11-sl2021/jwt"] {
+    #[allow(unused_mut)]
+    let mut labelled: Vec<Value> = ["VC2_0_JOSE", "vc20-bssl/jwt"]
+        .map(|label| verifiable_credential_container(&issuer, label))
+        .into();
+    #[cfg(feature = "vc11")]
+    labelled.extend(["VC1_0_JWT", "vc11-sl2021/jwt"].map(|label| vc11_container(&issuer, label)));
+    let count = labelled.len();
+    for container in labelled {
         let token = bearer_token(&issuer, "did:web:localhost%3A0:credential-service");
+        let label = container["format"].clone();
         let response = post(
             &format!("{base}/credentials"),
             &token,
-            &credential_message_body(vec![verifiable_credential_container(&issuer, label)]),
+            &credential_message_body(vec![container]),
         )
         .await
         .expect("request completes");
-        assert_eq!(
-            response.status(),
-            reqwest::StatusCode::OK,
-            "format label '{label}' names a JWT credential this service can verify"
-        );
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{label}");
     }
-    assert_eq!(state.store.all().len(), 2);
+    assert_eq!(state.store.all().len(), count);
 }

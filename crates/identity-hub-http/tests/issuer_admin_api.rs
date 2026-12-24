@@ -499,7 +499,7 @@ async fn credential_definitions_crud() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seeded["credentialType"], json!("MembershipCredential"));
-    assert_eq!(seeded["format"], json!("VC1_0_JWT"));
+    assert_eq!(seeded["format"], json!("VC2_0_JOSE"));
     assert_eq!(seeded["validity"], json!(3600));
     assert_eq!(seeded["attestations"], json!(["membership"]));
     assert!(seeded["createdAt"].as_u64().is_some());
@@ -512,7 +512,7 @@ async fn credential_definitions_crud() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["id"], json!("dataprocessor"));
-    assert_eq!(created["format"], json!("VC1_0_JWT"), "format defaults");
+    assert_eq!(created["format"], json!("VC2_0_JOSE"), "format defaults");
     assert_eq!(
         created["validity"],
         json!(3600),
@@ -667,7 +667,7 @@ async fn metadata_and_credential_requests_follow_the_catalog() {
         dataprocessor["credentialType"],
         json!("DataProcessorCredential")
     );
-    assert_eq!(dataprocessor["profile"], json!("vc11-sl2021/jwt"));
+    assert_eq!(dataprocessor["profile"], json!("vc20-bssl/jwt"));
     assert_eq!(dataprocessor["bindingMethods"], json!(["did:web"]));
 
     let response = hub
@@ -694,7 +694,7 @@ async fn metadata_and_credential_requests_follow_the_catalog() {
     let delivered = holder.deliveries();
     let vc = jws_payload(delivered[0]["credentials"][0]["payload"].as_str().unwrap());
     assert_eq!(
-        vc["vc"]["type"],
+        vc["type"],
         json!(["VerifiableCredential", "DataProcessorCredential"])
     );
     assert_eq!(
@@ -1029,13 +1029,13 @@ async fn manual_approval_delivery_and_revocation_end_to_end() {
     assert_eq!(record["holderId"], json!(holder_id));
     assert_eq!(record["holderDid"], json!(holder.did()));
     assert_eq!(record["issuanceProcessId"], json!(process_id));
-    assert_eq!(record["format"], json!("VC1_0_JWT"));
+    assert_eq!(record["format"], json!("VC2_0_JOSE"));
     assert_eq!(record["status"], json!("active"));
     let issued_at = record["issuedAt"].as_u64().unwrap();
     assert_eq!(record["expiresAt"].as_u64().unwrap(), issued_at + 3600);
     let index = record["statusListIndex"].as_u64().expect("statusListIndex") as usize;
 
-    // (4) The delivered VC carries a StatusList2021Entry pointing at it.
+    // (4) The delivered VC carries a BitstringStatusListEntry pointing at it.
     let deliveries = holder.deliveries();
     assert_eq!(deliveries.len(), 1);
     assert_eq!(deliveries[0]["holderPid"], json!("holder-pid-1"));
@@ -1043,15 +1043,14 @@ async fn manual_approval_delivery_and_revocation_end_to_end() {
     let vc_jws = deliveries[0]["credentials"][0]["payload"].as_str().unwrap();
     verify_with_issuer_key(&hub, vc_jws);
     let vc = jws_payload(vc_jws);
-    assert_eq!(vc["sub"], json!(holder.did()));
-    assert_eq!(vc["jti"], json!(credential_id));
-    assert_eq!(vc["vc"]["id"], json!(credential_id));
-    let list_url = format!("{}/statuslist/revocation", hub.public);
+    assert_eq!(vc["credentialSubject"]["id"], json!(holder.did()));
+    assert_eq!(vc["id"], json!(credential_id));
+    let list_url = format!("{}/statuslist/bitstring", hub.public);
     assert_eq!(
-        vc["vc"]["credentialStatus"],
+        vc["credentialStatus"],
         json!({
             "id": format!("{list_url}#{index}"),
-            "type": "StatusList2021Entry",
+            "type": "BitstringStatusListEntry",
             "statusPurpose": "revocation",
             "statusListIndex": index.to_string(),
             "statusListCredential": list_url,
@@ -1206,6 +1205,7 @@ async fn a_rejected_holder_stays_rejected_under_another_spelling_of_its_did() {
 /// `secs` as an RFC 3339 UTC date-time to the second, the
 /// `xsd:dateTime` form VC 1.1 dates take (days-to-civil after Howard
 /// Hinnant's algorithm).
+#[cfg(feature = "vc11")]
 fn rfc3339(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
@@ -1230,12 +1230,21 @@ fn rfc3339(secs: u64) -> String {
 /// credential carries as `nbf` (and `expirationDate` as `exp`); a verifier
 /// that maps the JWT back to a credential finds none without it. Both the
 /// DCP delivery and the OID4VCI credential must carry them.
+#[cfg(feature = "vc11")]
 #[tokio::test]
 async fn issued_credentials_carry_their_issuance_and_expiration_dates() {
     assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
     assert_eq!(rfc3339(1_792_017_886), "2026-10-14T22:44:46Z");
 
     let hub = spawn_hub(HolderApproval::Auto).await;
+    let mut legacy = with_a_claim("membership-credential", "MembershipCredential");
+    legacy["format"] = json!("VC1_0_JWT");
+    let (status, body) = hub.put("/credentialdefinitions", legacy).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // As in EDC, an update that names no format keeps it.
+    let update = with_a_claim("membership-credential", "MembershipCredential");
+    let (_, body) = hub.put("/credentialdefinitions", update).await;
+    assert_eq!(body["profile"], json!("vc11-sl2021/jwt"));
     let holder = FakeHolder::spawn("holder").await;
     let response = hub
         .request_credentials(&holder, "pid-1", &["membership-credential"])
@@ -1343,8 +1352,8 @@ async fn each_configured_type_is_issued_with_its_own_claims() {
     ];
     for (at, (ty, validity, subject)) in expected.into_iter().enumerate() {
         let vc = jws_payload(delivery["credentials"][at]["payload"].as_str().unwrap());
-        assert_eq!(vc["vc"]["type"], json!(["VerifiableCredential", ty]));
-        assert_eq!(vc["vc"]["credentialSubject"], subject);
+        assert_eq!(vc["type"], json!(["VerifiableCredential", ty]));
+        assert_eq!(vc["credentialSubject"], subject);
         let lasts = vc["exp"].as_u64().unwrap() - vc["iat"].as_u64().unwrap();
         assert_eq!(lasts, validity);
     }
@@ -1377,7 +1386,7 @@ async fn oid4vci_issues_the_configured_claims_or_nothing() {
     assert_eq!(response.status(), StatusCode::OK);
     let body: Value = response.json().await.unwrap();
     let vc = jws_payload(body["credentials"][0]["credential"].as_str().unwrap());
-    let subject = &vc["vc"]["credentialSubject"];
+    let subject = &vc["credentialSubject"];
     assert_eq!(subject["membership"], json!({"status": "Active"}), "{vc}");
 
     // A definition an operator made without mappings has nothing to say.
@@ -1468,6 +1477,7 @@ async fn failed_delivery_is_errored_and_maps_to_dcp_rejected() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[cfg(feature = "vc11")]
 #[tokio::test]
 async fn status_list_is_a_signed_status_list_credential() {
     let hub = spawn_hub(HolderApproval::Auto).await;
@@ -1498,7 +1508,9 @@ async fn status_list_is_a_signed_status_list_credential() {
         vc["credentialSubject"]["statusPurpose"],
         json!("revocation")
     );
-    let bits = decode_list(vc["credentialSubject"]["encodedList"].as_str().unwrap());
+    // StatusList2021 says base64, which EDC takes to the letter.
+    let list = STANDARD.decode(vc["credentialSubject"]["encodedList"].as_str().unwrap());
+    let bits = gunzip(&list.expect("base64, not base64url"));
     assert_eq!(bits.len(), STATUS_LIST_BYTES);
     assert!(bits.iter().all(|b| *b == 0));
 }
@@ -1509,11 +1521,9 @@ fn urlencode(value: &str) -> String {
     value.replace(':', "%3A")
 }
 
-fn decode_list(encoded: &str) -> Vec<u8> {
-    // StatusList2021 says base64, which EDC takes to the letter.
-    let gzipped = STANDARD.decode(encoded).expect("base64, not base64url");
+fn gunzip(gzipped: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
-    flate2::read::GzDecoder::new(&gzipped[..])
+    flate2::read::GzDecoder::new(gzipped)
         .read_to_end(&mut bytes)
         .expect("gzip");
     bytes
@@ -1524,7 +1534,7 @@ fn decode_list(encoded: &str) -> Vec<u8> {
 async fn status_list_bit(hub: &Hub, index: usize) -> bool {
     let jwt = hub
         .client
-        .get(format!("{}/statuslist/revocation", hub.public))
+        .get(format!("{}/statuslist/bitstring", hub.public))
         .send()
         .await
         .unwrap()
@@ -1532,11 +1542,9 @@ async fn status_list_bit(hub: &Hub, index: usize) -> bool {
         .await
         .unwrap();
     verify_with_issuer_key(hub, &jwt);
-    let bits = decode_list(
-        jws_payload(&jwt)["vc"]["credentialSubject"]["encodedList"]
-            .as_str()
-            .unwrap(),
-    );
+    let list = jws_payload(&jwt)["credentialSubject"]["encodedList"].clone();
+    let base64url = list.as_str().unwrap().strip_prefix('u').expect("multibase");
+    let bits = gunzip(&URL_SAFE_NO_PAD.decode(base64url).unwrap());
     assert_eq!(bits.len(), STATUS_LIST_BYTES);
     bits[index / 8] & (0x80 >> (index % 8)) != 0
 }
@@ -1803,9 +1811,9 @@ async fn an_oid4vci_credential_is_recorded_and_revocable() {
     let vc_jws = body["credentials"][0]["credential"].as_str().unwrap();
     verify_with_issuer_key(&hub, vc_jws);
     let vc = jws_payload(vc_jws);
-    let credential_id = vc["vc"]["id"].as_str().unwrap().to_string();
-    let entry = &vc["vc"]["credentialStatus"];
-    assert_eq!(entry["type"], json!("StatusList2021Entry"), "{vc}");
+    let credential_id = vc["id"].as_str().unwrap().to_string();
+    let entry = &vc["credentialStatus"];
+    assert_eq!(entry["type"], json!("BitstringStatusListEntry"), "{vc}");
     let index: usize = entry["statusListIndex"].as_str().unwrap().parse().unwrap();
 
     // The holder is on the operator's list, still pending: the offer

@@ -72,6 +72,8 @@
 // the STS signed with until 2026-12-24; it now signs as `state.identity`, and
 // the nested token names its presenter in `sub`, not in `aud`.
 
+mod common;
+
 use std::sync::Arc;
 
 use identity_hub_core::identity::ServiceIdentity;
@@ -159,7 +161,7 @@ fn seed_membership_credential(state: &AppState) {
         rejection_reason: None,
         credentials: vec![CredentialContainer {
             credential_type: "MembershipCredential".to_string(),
-            payload: json!(MEMBERSHIP_MARKER),
+            payload: json!(common::marked_credential(MEMBERSHIP_MARKER)),
             format: "jwt".to_string(),
         }],
     });
@@ -207,27 +209,7 @@ async fn query(base: &str, bearer: &str) -> reqwest::Response {
 /// back* rather than only on the status code - the difference between "the
 /// request was refused" and "the request succeeded but disclosed nothing".
 async fn returned_markers(response: reqwest::Response) -> Vec<String> {
-    let body: Value = response
-        .json()
-        .await
-        .expect("successful presentation response is JSON");
-    let presentation = body["presentation"]
-        .as_array()
-        .expect("presentation array")
-        .clone();
-    presentation
-        .iter()
-        .flat_map(|vp| {
-            let vp_jws = vp.as_str().expect("presentation entry is a JWS string");
-            let (_, _, vp_payload) = dcp_core::decode_jws_unverified(vp_jws).expect("valid VP JWS");
-            vp_payload["vp"]["verifiableCredential"]
-                .as_array()
-                .expect("verifiableCredential array")
-                .iter()
-                .map(|v| v.as_str().expect("marker payload is a string").to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    common::returned_markers(&response.json().await.expect("valid JSON response body"))
 }
 
 /// Asserts that a response disclosed no credential at all: either it was
@@ -355,16 +337,7 @@ async fn a_token_from_this_hubs_own_sts_is_accepted_by_its_own_presentation_api(
     );
 
     let parsed: Value = serde_json::from_str(&body).expect("successful response is JSON");
-    let vp_jws = parsed["presentation"][0]
-        .as_str()
-        .expect("presentation entry is a JWS string");
-    let (_, _, vp_payload) = dcp_core::decode_jws_unverified(vp_jws).expect("valid VP JWS");
-    let markers: Vec<String> = vp_payload["vp"]["verifiableCredential"]
-        .as_array()
-        .expect("verifiableCredential array")
-        .iter()
-        .map(|v| v.as_str().expect("marker payload is a string").to_string())
-        .collect();
+    let markers = common::returned_markers(&parsed);
     assert_eq!(
         markers,
         vec![MEMBERSHIP_MARKER.to_string()],

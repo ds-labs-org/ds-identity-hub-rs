@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Form;
@@ -11,25 +12,31 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use dcp_core::{now_secs, service_endpoint_url, sign_jws};
+#[cfg(feature = "vc11")]
+use identity_hub_core::credential::VC11_CONTEXT;
+use identity_hub_core::credential::{CredentialFormat, JwtCredential, VC2_CONTEXT};
 use identity_hub_core::messages::{
     CredentialContainer, CredentialMessage, CredentialObject, CredentialOfferMessage,
     CredentialRequestMessage, CredentialStatus, IssuerMetadata, PresentationQueryMessage,
-    PresentationResponseMessage, VC_CONTEXT,
+    PresentationResponseMessage,
 };
+use identity_hub_core::oid4vci::sign_jws_with_header;
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::{self, StsTokenRequest};
 
 use crate::auth::{AuthError, verify_bearer_token, verify_nested_access_token};
 use crate::config::{HolderApproval, Mode};
+#[cfg(feature = "vc11")]
+use crate::issuer::STATUS_LIST_CONTEXT;
 use crate::issuer::{
     CredentialDefinition, CredentialRecordStatus, Holder, HolderStatus, IssuanceProcess,
     IssuedCredential, MAX_PENDING_PROCESSES, MAX_PENDING_PROCESSES_PER_HOLDER,
-    MAX_REQUEST_CREDENTIALS, ProcessState, STATUS_LIST_CONTEXT, STATUS_LIST_PATH,
+    MAX_REQUEST_CREDENTIALS, ProcessState, status_list_path,
 };
 use crate::registry_trust::{check_issuer, registry_configured};
 use crate::state::AppState;
 use crate::validation::{
-    ValidationError, check_credential_claims, check_known_holder_pid, is_within_validity,
+    CLOCK_SKEW_SECS, ValidationError, check_credential_claims, check_known_holder_pid,
     validate_offer_credentials, validate_status, verify_credential_proofs,
 };
 
@@ -43,11 +50,19 @@ pub fn router(state: Arc<AppState>) -> Router {
             .route("/presentations/query", post(presentation_query))
             .route("/credentials", post(storage_write))
             .route("/offers", post(credential_offer)),
-        Mode::IssuerService => router
-            .route("/credentials", post(credential_request))
-            .route("/requests/{id}", get(request_status))
-            .route("/metadata", get(issuer_metadata))
-            .route(STATUS_LIST_PATH, get(status_list)),
+        Mode::IssuerService => {
+            router = router
+                .route("/credentials", post(credential_request))
+                .route("/requests/{id}", get(request_status))
+                .route("/metadata", get(issuer_metadata));
+            for &format in CredentialFormat::ALL {
+                router = router.route(
+                    status_list_path(format),
+                    get(move |State(state)| status_list(state, format)),
+                );
+            }
+            router
+        }
     };
     // OID4VCI runs side by side with DCP on the same process: the Issuer
     // Service is also an OID4VCI Credential Issuer, the Credential Service
@@ -71,14 +86,15 @@ fn caller(claims: &serde_json::Value) -> &str {
         .unwrap_or("")
 }
 
-/// The `iss` a JWT-format credential container's payload claims (its
+/// The issuer a JWT-format credential container's payload claims (its
 /// signature is checked by `verify_credential_proofs`).
 fn credential_issuer(
     container: &identity_hub_core::messages::CredentialContainer,
 ) -> Option<String> {
     let jws = container.payload.as_str()?;
     let (_, _, payload) = dcp_core::decode_jws_unverified(jws).ok()?;
-    payload.get("iss")?.as_str().map(str::to_string)
+    let issuer = JwtCredential::read(&payload).ok()?.issuer().ok()?;
+    Some(issuer.to_string())
 }
 
 fn auth_error_response(err: AuthError) -> Response {
@@ -250,9 +266,12 @@ async fn presentation_query(
         .filter(|t| allowed_types.contains(t))
         .collect();
     let matched = presentable(state.store.credentials_of_types(&effective_types));
-    let vp_jws = build_presentation(&state, caller_did, &matched);
+    let presentations = matched
+        .iter()
+        .map(|(format, credentials)| build_presentation(&state, caller_did, *format, credentials))
+        .collect();
 
-    Json(PresentationResponseMessage::new(vec![vp_jws])).into_response()
+    Json(PresentationResponseMessage::new(presentations)).into_response()
 }
 
 /// The credential types the caller's own nested `token` claim actually
@@ -304,51 +323,102 @@ async fn granted_credential_types(
     Ok(state.scope_matcher.credential_types(&granted_scopes))
 }
 
-/// Leaves out of a presentation what a verifier must refuse anyway
-/// (2026-10-16 project audit, E2): a JWT credential outside its validity
-/// window, and a credential already included (stored twice).
-fn presentable(credentials: Vec<CredentialContainer>) -> Vec<CredentialContainer> {
+/// The JWT credentials to present, by format: DCP requires a presentation to
+/// hold credentials of one data model only. Leaves out what a verifier must
+/// refuse anyway (2026-10-16 project audit, E2): a credential outside its
+/// validity period, one already included (stored twice), and one that is not
+/// of a supported format.
+fn presentable(credentials: Vec<CredentialContainer>) -> BTreeMap<CredentialFormat, Vec<String>> {
     let now = now_secs();
     let mut seen = std::collections::HashSet::new();
-    credentials
-        .into_iter()
-        .filter(|c| seen.insert(c.payload.to_string()))
-        .filter(|c| {
-            c.payload
-                .as_str()
-                .and_then(|jws| dcp_core::decode_jws_unverified(jws).ok())
-                .is_none_or(|(_, _, payload)| is_within_validity(&payload, now))
-        })
-        .collect()
+    let mut presentable = BTreeMap::<_, Vec<String>>::new();
+    for container in credentials {
+        let Some(jws) = container.payload.as_str() else {
+            continue;
+        };
+        let Ok((_, _, payload)) = dcp_core::decode_jws_unverified(jws) else {
+            continue;
+        };
+        let Ok(credential) = JwtCredential::read(&payload) else {
+            continue;
+        };
+        if credential.is_valid_at(now, CLOCK_SKEW_SECS) && seen.insert(jws.to_string()) {
+            presentable
+                .entry(credential.format)
+                .or_default()
+                .push(jws.to_string());
+        }
+    }
+    presentable
 }
 
+/// The presentation of `credentials`, all of them of `format`.
 fn build_presentation(
     state: &AppState,
     audience: &str,
-    credentials: &[CredentialContainer],
+    format: CredentialFormat,
+    credentials: &[String],
 ) -> String {
     let now = now_secs();
-    let verifiable_credentials: Vec<Value> =
-        credentials.iter().map(|c| c.payload.clone()).collect();
-    let payload = json!({
-        "iss": state.identity.own_did(),
-        "sub": state.identity.own_did(),
-        "aud": audience,
-        "vp": {
-            "@context": [VC_CONTEXT],
-            "type": ["VerifiablePresentation"],
-            "holder": state.identity.own_did(),
-            "verifiableCredential": verifiable_credentials,
-        },
-        "iat": now,
-        "exp": now + 300,
-        "jti": Uuid::new_v4().to_string(),
-    });
-    sign_jws(
-        &payload,
-        &state.identity.key_pair.signing_key(),
-        state.identity.own_key_id(),
-    )
+    let own_did = state.identity.own_did();
+    let signed = |mut payload: Value| {
+        payload["iss"] = json!(own_did);
+        payload["sub"] = json!(own_did);
+        payload["aud"] = json!(audience);
+        payload["iat"] = json!(now);
+        payload["exp"] = json!(now + 300);
+        payload["jti"] = json!(Uuid::new_v4().to_string());
+        sign_typed(state, format, "vp+jwt", &payload)
+    };
+    match format {
+        #[cfg(feature = "vc11")]
+        CredentialFormat::Vc11Jwt => signed(json!({
+            "vp": {
+                "@context": [VC11_CONTEXT],
+                "type": ["VerifiablePresentation"],
+                "holder": own_did,
+                "verifiableCredential": credentials,
+            },
+        })),
+        CredentialFormat::Vc20Jose => {
+            let enveloped: Vec<Value> = credentials
+                .iter()
+                .map(|jws| {
+                    json!({
+                        "@context": VC2_CONTEXT,
+                        "id": format!("data:application/vc+jwt,{jws}"),
+                        "type": "EnvelopedVerifiableCredential",
+                    })
+                })
+                .collect();
+            // The JWT is the presentation, as VC-JOSE-COSE says and the DCP
+            // TCK expects. EDC sends an `EnvelopedVerifiablePresentation`
+            // around it by default, and accepts both since 1.0.
+            signed(json!({
+                "@context": [VC2_CONTEXT],
+                "type": ["VerifiablePresentation"],
+                "holder": own_did,
+                "verifiableCredential": enveloped,
+            }))
+        }
+    }
+}
+
+/// Signs `payload` with this service's key. VC-JOSE-COSE says a VC 2.0 JWT
+/// has a `typ`, here `media_type`; VC 1.1 does not.
+fn sign_typed(
+    state: &AppState,
+    format: CredentialFormat,
+    media_type: &str,
+    payload: &Value,
+) -> String {
+    let mut header = json!({"kid": state.identity.own_key_id()});
+    match format {
+        #[cfg(feature = "vc11")]
+        CredentialFormat::Vc11Jwt => {}
+        CredentialFormat::Vc20Jose => header["typ"] = json!(media_type),
+    }
+    sign_jws_with_header(header, payload, &state.identity.key_pair)
 }
 
 // ---- Credential Issuance Protocol: Storage API ----
@@ -889,11 +959,11 @@ async fn try_deliver_issued_credential(
                 "the revocation status list is exhausted; no further credentials can be issued",
             )?;
         allocated.push(index);
-        let minted = mint_credential(state, definition, holder_did, subject, Some(index));
+        let minted = mint_credential(state, definition, holder_did, subject, index);
         containers.push(CredentialContainer {
             credential_type: definition.credential_type.clone(),
             payload: json!(minted.jws),
-            format: "jwt".to_string(),
+            format: definition.profile.to_string(),
         });
         records.push(IssuedCredential {
             id: minted.id,
@@ -902,7 +972,7 @@ async fn try_deliver_issued_credential(
             holder_id: job.holder_id.clone(),
             holder_did: holder_did.to_string(),
             issuance_process_id: job.process_id.clone(),
-            format: definition.format.clone(),
+            format: definition.format,
             issued_at: minted.issued_at,
             expires_at: minted.expires_at,
             status: CredentialRecordStatus::Active,
@@ -966,13 +1036,13 @@ pub(crate) struct MintedCredential {
     pub expires_at: u64,
 }
 
-/// The public URL of this issuer's revocation status list.
-pub(crate) fn status_list_url(state: &AppState) -> String {
-    format!("{}{STATUS_LIST_PATH}", state.base_url())
+/// The public URL of this issuer's revocation list for `format`.
+fn status_list_url(state: &AppState, format: CredentialFormat) -> String {
+    format!("{}{}", state.base_url(), status_list_path(format))
 }
 
-/// Signs `definition` as a JWT VC (`vc` claim, W3C VC 1.1 data model) bound
-/// to `holder_did`, valid for the definition's `validity`. Shared by both
+/// Signs `definition` as a JWT credential of its format, bound to
+/// `holder_did` and valid for the definition's `validity`. Shared by both
 /// issuance protocols this hub speaks - DCP's asynchronous delivery
 /// (`try_deliver_issued_credential`) and OID4VCI's Credential Endpoint
 /// (`crate::oid4vci`) - so a holder gets the same credential whichever
@@ -981,70 +1051,84 @@ pub(crate) fn status_list_url(state: &AppState) -> String {
 /// `subject` is what the credential says about the holder besides its `id`
 /// (`crate::issuer_config::Attestations::subject_claims`).
 ///
-/// With `status_index`, the VC carries a `StatusList2021Entry` pointing at
-/// that bit of [`status_list_url`]. Both protocols pass one, and record an
+/// `status_index` is its bit in the revocation list. Both protocols record an
 /// issued-credential entry the admin API can revoke (OID4VCI since the
 /// 2026-10-16 audit, E1: see `oid4vci::record_and_mint`).
-///
-/// The issuance date is `nbf` and the expiration date `exp`, as VC 1.1's
-/// JWT encoding maps them, and the `vc` object repeats both as
-/// `issuanceDate`/`expirationDate` for verifiers that read it alone
-/// (2026-11-01 audit, M3: VC 1.1 requires an `issuanceDate`).
 pub(crate) fn mint_credential(
     state: &AppState,
     definition: &CredentialDefinition,
     holder_did: &str,
     mut subject: Map<String, Value>,
-    status_index: Option<usize>,
+    status_index: usize,
 ) -> MintedCredential {
+    let format = definition.format;
+    let issuer = state.identity.own_did();
     let issued_at = now_secs();
     let expires_at = issued_at + definition.validity;
     let id = format!("urn:uuid:{}", Uuid::new_v4());
     subject.insert("id".to_string(), json!(holder_did));
+    let (data_model, status_type) = match format {
+        #[cfg(feature = "vc11")]
+        CredentialFormat::Vc11Jwt => (
+            vec![VC11_CONTEXT, STATUS_LIST_CONTEXT],
+            "StatusList2021Entry",
+        ),
+        CredentialFormat::Vc20Jose => (vec![VC2_CONTEXT], "BitstringStatusListEntry"),
+    };
+    let mut context: Vec<&str> = data_model;
+    context.extend(definition.additional_context.iter().map(String::as_str));
+    let list_url = status_list_url(state, format);
     let mut vc = json!({
-        "@context": [VC_CONTEXT],
+        "@context": context,
         "id": id,
         "type": ["VerifiableCredential", definition.credential_type],
-        "issuer": state.identity.own_did(),
-        "issuanceDate": xsd_date_time(issued_at),
-        "expirationDate": xsd_date_time(expires_at),
+        "issuer": issuer,
         "credentialSubject": subject,
-    });
-    if let Some(index) = status_index {
-        let list_url = status_list_url(state);
-        vc["@context"] = json!([VC_CONTEXT, STATUS_LIST_CONTEXT]);
-        vc["credentialStatus"] = json!({
-            "id": format!("{list_url}#{index}"),
-            "type": "StatusList2021Entry",
+        "credentialStatus": {
+            "id": format!("{list_url}#{status_index}"),
+            "type": status_type,
             "statusPurpose": "revocation",
-            "statusListIndex": index.to_string(),
+            "statusListIndex": status_index.to_string(),
             "statusListCredential": list_url,
-        });
-    }
-    let vc_payload = json!({
-        "iss": state.identity.own_did(),
-        "sub": holder_did,
-        "vc": vc,
-        "iat": issued_at,
-        "nbf": issued_at,
-        "exp": expires_at,
-        "jti": id,
+        },
     });
-    let jws = sign_jws(
-        &vc_payload,
-        &state.identity.key_pair.signing_key(),
-        state.identity.own_key_id(),
-    );
+    let payload = match format {
+        // The dates are `nbf` and `exp`, as VC 1.1's JWT encoding maps them,
+        // and the `vc` object repeats both for verifiers that read it alone
+        // (2026-11-01 audit, M3: VC 1.1 requires an `issuanceDate`).
+        #[cfg(feature = "vc11")]
+        CredentialFormat::Vc11Jwt => {
+            vc["issuanceDate"] = json!(xsd_date_time(issued_at));
+            vc["expirationDate"] = json!(xsd_date_time(expires_at));
+            json!({
+                "iss": issuer,
+                "sub": holder_did,
+                "vc": vc,
+                "iat": issued_at,
+                "nbf": issued_at,
+                "exp": expires_at,
+                "jti": id,
+            })
+        }
+        CredentialFormat::Vc20Jose => {
+            vc["validFrom"] = json!(xsd_date_time(issued_at));
+            vc["validUntil"] = json!(xsd_date_time(expires_at));
+            vc["iss"] = json!(issuer);
+            vc["iat"] = json!(issued_at);
+            vc["exp"] = json!(expires_at);
+            vc
+        }
+    };
     MintedCredential {
         id,
-        jws,
+        jws: sign_typed(state, format, "vc+jwt", &payload),
         issued_at,
         expires_at,
     }
 }
 
 /// `secs` (Unix time) as an RFC 3339 UTC date-time to the second, the
-/// `xsd:dateTime` form of VC 1.1 dates. A date past chrono's range (a
+/// `xsd:dateTime` form of credential dates. A date past chrono's range (a
 /// definition `validity` of more than 260,000 years) is clamped to its end.
 fn xsd_date_time(secs: u64) -> String {
     i64::try_from(secs)
@@ -1084,7 +1168,7 @@ pub(crate) fn credential_object(definition: &CredentialDefinition) -> Credential
         credential_type: Some(definition.credential_type.clone()),
         binding_methods: Some(vec!["did:web".to_string()]),
         credential_schema: None,
-        profile: Some("vc10-sl2021/jwt".to_string()),
+        profile: Some(definition.profile.to_string()),
         issuance_policy: None,
         offer_reason: None,
     }
@@ -1108,44 +1192,67 @@ async fn issuer_metadata(State(state): State<Arc<AppState>>) -> Json<IssuerMetad
     ))
 }
 
-/// `GET /statuslist/revocation`: this issuer's StatusList2021Credential as a
-/// JWT signed with the issuer's own key (`application/vc+jwt`). Public and
-/// unauthenticated by design - verifiers dereference `statusListCredential`
-/// - so the signed JWT is cached until the next revocation changes a bit.
-async fn status_list(State(state): State<Arc<AppState>>) -> Response {
-    let jwt = {
-        let mut issued = state.issued.lock().expect("issued lock poisoned");
-        match &issued.status_list.cached_jwt {
-            Some(jwt) => jwt.clone(),
-            None => {
-                let list_url = status_list_url(&state);
-                let now = now_secs();
-                let payload = json!({
-                    "iss": state.identity.own_did(),
-                    "sub": list_url,
-                    "iat": now,
-                    "nbf": now,
-                    "vc": {
-                        "@context": [VC_CONTEXT, STATUS_LIST_CONTEXT],
-                        "id": list_url,
-                        "type": ["VerifiableCredential", "StatusList2021Credential"],
-                        "issuer": state.identity.own_did(),
-                        "credentialSubject": {
-                            "id": format!("{list_url}#list"),
-                            "type": "StatusList2021",
-                            "statusPurpose": "revocation",
-                            "encodedList": issued.status_list.encoded(),
-                        },
+/// How long a VC 2.0 status list is valid; signed anew after half of it.
+const STATUS_LIST_VALIDITY_SECS: u64 = 24 * 3600;
+
+/// This issuer's revocation list for credentials of `format`, as a JWT signed
+/// with the issuer's own key (`application/vc+jwt`): a
+/// `BitstringStatusListCredential` or, for VC 1.1, a
+/// `StatusList2021Credential`. Public and unauthenticated by design -
+/// verifiers dereference `statusListCredential` - so the signed JWT is cached
+/// until the next revocation changes a bit.
+async fn status_list(state: Arc<AppState>, format: CredentialFormat) -> Response {
+    let now = now_secs();
+    let mut issued = state.issued.lock().expect("issued lock poisoned");
+    let cached = issued.status_list.cached.get(&format);
+    let jwt = match cached.filter(|(_, until)| now < *until) {
+        Some((jwt, _)) => jwt.clone(),
+        None => {
+            let list_url = status_list_url(&state, format);
+            let issuer = state.identity.own_did();
+            let list = |context: Value, list_type: &str| {
+                json!({
+                    "@context": context,
+                    "id": list_url,
+                    "type": ["VerifiableCredential", format!("{list_type}Credential")],
+                    "issuer": issuer,
+                    "credentialSubject": {
+                        "id": format!("{list_url}#list"),
+                        "type": list_type,
+                        "statusPurpose": "revocation",
+                        "encodedList": issued.status_list.encoded(format),
                     },
-                });
-                let jwt = sign_jws(
-                    &payload,
-                    &state.identity.key_pair.signing_key(),
-                    state.identity.own_key_id(),
-                );
-                issued.status_list.cached_jwt = Some(jwt.clone());
-                jwt
-            }
+                })
+            };
+            let (payload, serve_until) = match format {
+                #[cfg(feature = "vc11")]
+                CredentialFormat::Vc11Jwt => (
+                    json!({
+                        "iss": issuer,
+                        "sub": list_url,
+                        "iat": now,
+                        "nbf": now,
+                        "vc": list(json!([VC11_CONTEXT, STATUS_LIST_CONTEXT]), "StatusList2021"),
+                    }),
+                    u64::MAX,
+                ),
+                CredentialFormat::Vc20Jose => {
+                    let expires_at = now + STATUS_LIST_VALIDITY_SECS;
+                    let mut list = list(json!([VC2_CONTEXT]), "BitstringStatusList");
+                    list["validFrom"] = json!(xsd_date_time(now));
+                    list["validUntil"] = json!(xsd_date_time(expires_at));
+                    list["iss"] = json!(issuer);
+                    list["iat"] = json!(now);
+                    list["exp"] = json!(expires_at);
+                    (list, now + STATUS_LIST_VALIDITY_SECS / 2)
+                }
+            };
+            let jwt = sign_typed(&state, format, "vc+jwt", &payload);
+            issued
+                .status_list
+                .cached
+                .insert(format, (jwt.clone(), serve_until));
+            jwt
         }
     };
     ([(header::CONTENT_TYPE, "application/vc+jwt")], jwt).into_response()
