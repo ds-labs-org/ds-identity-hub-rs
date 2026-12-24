@@ -738,6 +738,27 @@ mod sts_client_secret_tests {
     }
 }
 
+/// The wallet's OID4VCI options (`oid4vci` feature).
+#[cfg(test)]
+mod oid4vci_flag_tests {
+    use super::*;
+
+    #[test]
+    fn the_flags_exist_only_with_the_feature() {
+        for flag in [
+            &["--oid4vci-client-id", "c"][..],
+            &["--oid4vci-offer-endpoint"],
+            &["--oid4vci-offer-tx-code", "1234"],
+        ] {
+            let argv = ["identity-hub", "credential-service"];
+            let secret = ["--sts-client-secret", "test-secret"];
+            let argv = argv.iter().chain(&secret).chain(flag);
+            let parsed = Cli::try_parse_from(argv).is_ok();
+            assert_eq!(parsed, cfg!(feature = "oid4vci"), "{flag:?}");
+        }
+    }
+}
+
 /// Persistent identity keys (`vault-oxnative` feature).
 #[cfg(test)]
 mod vault_flag_tests {

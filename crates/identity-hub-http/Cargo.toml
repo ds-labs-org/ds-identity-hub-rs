@@ -36,7 +36,11 @@ flate2 = { workspace = true }
 chrono = { workspace = true }
 
 [features]
-default = ["vc11"]
+default = ["vc11", "oid4vci"]
+# OpenID for Verifiable Credential Issuance: the issuer's and the wallet's
+# endpoints and the `--oid4vci-*` flags. On by default; without it the hub
+# issues and receives credentials over DCP only.
+oid4vci = ["identity-hub-core/oid4vci"]
 # Legacy: issuing, storing and presenting VC Data Model 1.1 credentials (the
 # DCP profile `vc11-sl2021/jwt`) next to VC 2.0. On by default; without it the
 # hub handles VC 2.0 only.
