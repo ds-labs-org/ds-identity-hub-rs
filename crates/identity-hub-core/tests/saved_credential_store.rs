@@ -8,10 +8,13 @@ use identity_hub_core::store::{CredentialStore, StoredCredentialBatch};
 use identity_hub_graph::MAX_CREDENTIAL_BATCHES;
 use serde_json::{Value, json};
 
-/// Records in memory, by id.
+/// A record, with its id.
+type Saved = (String, Vec<u8>);
+
+/// Records in memory.
 #[derive(Clone, Default)]
 struct Disk {
-    records: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
+    records: Arc<Mutex<Vec<Saved>>>,
     full: bool,
 }
 
