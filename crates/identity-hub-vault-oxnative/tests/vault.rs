@@ -411,6 +411,41 @@ fn a_record_altered_on_disk_is_refused() {
     assert!(error.contains("Credentials: "), "{error}");
 }
 
+/// The files of the tables of records: also those no longer used.
+fn table_files(fixture: &Fixture) -> usize {
+    files(&fixture.vault())
+        .iter()
+        .filter(|f| f.parent().unwrap().ends_with("keyspaces/2/tables"))
+        .count()
+}
+
+#[test]
+fn opening_compacts_the_tables_and_leaves_no_other() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    let ids: Vec<String> = (0..4).map(|n| format!("a{n}")).collect();
+    {
+        let (db, keys) = raw(&fixture);
+        for (number, id) in (0_u64..).zip(&ids) {
+            let mut file = db.new_sst_file_for(&keys).unwrap();
+            let value = [b"\x01\0\0\0\x02", id.as_bytes(), b"1"].concat();
+            file.insert(&raw_key(Table::Credentials, &number.to_be_bytes()), &value)
+                .unwrap();
+            let file = file.finish().unwrap();
+            db.insert_stt_files(&[(keys.clone(), file)]).unwrap();
+        }
+    }
+    assert_eq!(table_files(&fixture), 4);
+
+    let saved: Vec<_> = ids.iter().map(|id| (id.as_str(), "1")).collect();
+    for _ in 0..3 {
+        let records = fixture.open().records(DID).unwrap();
+        assert_eq!(table_files(&fixture), 1);
+        assert_eq!(loaded(&*records, Table::Credentials), pairs(&saved));
+        records.commit(&[put(Table::Holders, "h", "1")]).unwrap();
+    }
+}
+
 /// The disk refuses a write (as when it is full) in a process of its own: the
 /// limit on the size of files is for a whole process.
 #[cfg(target_os = "linux")]
