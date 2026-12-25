@@ -47,24 +47,24 @@ fn with_router(state: AppState) -> (Arc<AppState>, Router) {
     (state, router)
 }
 
-/// Starts what an Issuer Service does on its own: the deliveries approved
-/// before a restart, and the deletion, now and every hour, of what
-/// `AppState::purge_expired` finds. To call once this service can be reached,
-/// since holders resolve its DID. Does nothing in Credential Service mode.
-pub fn start_issuer(state: &Arc<AppState>) {
-    if state.mode() != Mode::IssuerService {
-        return;
+/// Starts what this service does on its own: the deletion, now and every hour,
+/// of what `AppState::purge_expired` finds and, for an Issuer Service, the
+/// deliveries approved before a restart. To call once it can be reached,
+/// since holders resolve its DID.
+pub fn start_tasks(state: &Arc<AppState>) {
+    if state.mode() == Mode::IssuerService {
+        handlers::resume_deliveries(state);
     }
-    handlers::resume_deliveries(state);
     let state = Arc::downgrade(state);
     tokio::spawn(async move {
         let mut every_hour = tokio::time::interval(Duration::from_secs(3600));
         loop {
             every_hour.tick().await;
             let Some(state) = state.upgrade() else { return };
-            // A failure is already logged.
-            if let Ok(deleted @ 1..) = state.purge_expired(dcp_core::now_secs()) {
-                tracing::info!(deleted, "deleted the records of credentials long expired");
+            match state.purge_expired(dcp_core::now_secs()) {
+                Ok(0) => {}
+                Ok(deleted) => tracing::info!(deleted, "deleted credentials long expired"),
+                Err(e) => tracing::error!(error = %e, "expired credentials could not be deleted"),
             }
         }
     });

@@ -1,11 +1,11 @@
 //! TDD coverage for the 2026-09-20 independent security audit's
 //! unbounded-growth finding (MEDIUM), at the layer the Storage API actually
-//! calls: [`InMemoryCredentialStore`].
+//! calls: [`CredentialStore`].
 //!
 //! `../../identity-hub-graph/tests/bounded_graph_growth.rs` pins the bound
 //! where it has to be enforced (the graph's own insert path). This file pins
 //! that the bound is *reachable* through the public surface `POST
-//! /credentials` goes through - `InMemoryCredentialStore::store` /
+//! /credentials` goes through - `CredentialStore::store` /
 //! `::all` / `::credentials_of_types` - rather than only on a graph a caller
 //! would have to construct directly. `identity_hub_http::handlers::storage_write`
 //! calls exactly these methods, so this is the shape of the actual exposure.
@@ -18,7 +18,7 @@
 //! its own.
 
 use identity_hub_core::messages::CredentialContainer;
-use identity_hub_core::store::{InMemoryCredentialStore, StoredCredentialBatch};
+use identity_hub_core::store::{CredentialStore, StoredCredentialBatch};
 
 /// Must match `identity-hub-graph`'s own cap for accepted batches - this
 /// store adds no ceiling of its own, it inherits that one.
@@ -53,9 +53,9 @@ fn batch(issuer_pid: &str) -> StoredCredentialBatch {
 /// `MAX_CREDENTIAL_BATCHES + OVERSHOOT` batches.
 #[test]
 fn credential_store_does_not_grow_without_bound() {
-    let store = InMemoryCredentialStore::new();
+    let store = CredentialStore::new();
     for i in 0..(MAX_CREDENTIAL_BATCHES + OVERSHOOT) {
-        store.store(batch(&format!("issuer-pid-{i}")));
+        store.store(batch(&format!("issuer-pid-{i}"))).unwrap();
     }
 
     let stored = store.all();
@@ -87,9 +87,9 @@ fn credential_store_does_not_grow_without_bound() {
 /// every stored batch still round-trips. Green before and after.
 #[test]
 fn low_volume_writes_are_all_retained() {
-    let store = InMemoryCredentialStore::new();
+    let store = CredentialStore::new();
     for i in 0..16 {
-        store.store(batch(&format!("issuer-pid-{i}")));
+        store.store(batch(&format!("issuer-pid-{i}"))).unwrap();
     }
 
     let stored = store.all();

@@ -1,6 +1,6 @@
 //! Where a service keeps its state across restarts.
 //!
-//! A [`RecordStore`] holds the records of one service, in four [`Table`]s. It
+//! A [`RecordStore`] holds the records of one service, in [`Table`]s. It
 //! knows nothing of what they say. The service reads them all once, at startup,
 //! and works in memory from then on: it saves each change before it counts.
 
@@ -12,15 +12,19 @@ pub enum Table {
     Definitions = 1,
     Holders = 2,
     Processes = 3,
+    /// Those this service issued.
     Credentials = 4,
+    /// The deliveries of credentials this service received.
+    Received = 5,
 }
 
 impl Table {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Definitions,
         Self::Holders,
         Self::Processes,
         Self::Credentials,
+        Self::Received,
     ];
 }
 

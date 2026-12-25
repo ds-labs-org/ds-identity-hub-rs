@@ -142,13 +142,16 @@ const MEMBERSHIP_SCOPE: &str = "org.eclipse.dspace.dcp.vc.type:MembershipCredent
 const MEMBERSHIP_MARKER: &str = "membership-vc-jws";
 
 fn seed_membership_credential(state: &AppState) {
-    state.store.store(StoredCredentialBatch {
-        issuer_pid: "issuer-pid-membership".to_string(),
-        holder_pid: Some("holder-pid".to_string()),
-        status: "ISSUED".to_string(),
-        rejection_reason: None,
-        credentials: vec![container("MembershipCredential", MEMBERSHIP_MARKER)],
-    });
+    state
+        .store
+        .store(StoredCredentialBatch {
+            issuer_pid: "issuer-pid-membership".to_string(),
+            holder_pid: Some("holder-pid".to_string()),
+            status: "ISSUED".to_string(),
+            rejection_reason: None,
+            credentials: vec![container("MembershipCredential", MEMBERSHIP_MARKER)],
+        })
+        .unwrap();
 }
 
 /// Mints a real, correctly-signed nested Verifiable-Presentation access

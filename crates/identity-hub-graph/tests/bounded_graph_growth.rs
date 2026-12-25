@@ -11,7 +11,7 @@
 //! inserted unconditionally, with no cap, no deduplication, and no eviction.
 //! Both are driven directly by remote callers - `add_batch` from the Storage
 //! API (`POST /credentials`) via
-//! `identity_hub_core::store::InMemoryCredentialStore::store`, `add_offer`
+//! `identity_hub_core::store::CredentialStore::store`, `add_offer`
 //! from the Credential Offer API (`POST /offers`). The Storage API's
 //! deny-by-default trusted-issuer posture (the audit's Storage API HIGH,
 //! already fixed) narrows *who* can drive them, not *how much*: one

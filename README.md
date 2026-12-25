@@ -115,11 +115,12 @@ in the registry reaches the hub within about a quarter of the registry's
 snapshot TTL. Without a snapshot that verifies and has not expired, nobody
 is trusted; a failed refresh keeps the cached snapshot until it expires.
 
-### Persistent keys and issuer state
+### Persistent keys and state
 
-By default the hub's keys, and the issuer's holders, credential records and
-revocation list, are new at each start. A vault, an encrypted directory, keeps
-them:
+By default a restart loses the hub's keys, the issuer's holders, credential records
+and revocation list, and the credentials a Credential Service received. A vault,
+an encrypted directory, keeps them. Received credentials are deleted 7 days after
+they expire (`--credential-retention-days`).
 
 ```sh
 cargo build --release -p identity-hub-http
@@ -135,9 +136,9 @@ separately: together they give the private keys, and without the key file the
 identities are lost.
 
 **Restoring a backup undoes the revocations made since**: revoke those
-credentials again. If a change can't be saved (a full disk), the hub answers
-`500` and refuses all changes until it is restarted. A Credential Service only
-keeps its keys, not yet the credentials it stores.
+credentials again. It also loses the credentials received since. If a change can't
+be saved (a full disk), the hub answers `500` and refuses all changes until it is
+restarted.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for exactly what's implemented,
 simplified, or out of scope, and for a real, date-stamped conformance run
@@ -222,7 +223,7 @@ no record. Records are deleted 7 days after their credential expires
 (`--credential-retention-days`), which frees their bit.
 
 All of this state is lost on restart, unless the hub has a vault (see
-"Persistent keys and issuer state").
+"Persistent keys and state").
 
 ## Crates
 

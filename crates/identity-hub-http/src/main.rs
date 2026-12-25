@@ -9,7 +9,7 @@ use identity_hub_http::config::{
     HolderApproval, Mode, SECS_PER_DAY,
 };
 use identity_hub_http::issuer_config::IssuerConfig;
-use identity_hub_http::{Config, build_admin, build_with_vault, start_issuer};
+use identity_hub_http::{Config, build_admin, build_with_vault, start_tasks};
 
 /// ds-identity-hub-rs: a from-scratch Rust DCP Identity Hub bootstrap. Boots
 /// as either a Credential Service (Verifiable Presentation Protocol +
@@ -155,9 +155,10 @@ struct CommonArgs {
     /// MembershipCredential.
     #[arg(long, env = "IDENTITY_HUB_ISSUER_CONFIG")]
     issuer_config: Option<std::path::PathBuf>,
-    /// How many days after a credential expires to delete its record, which
-    /// frees its place in the revocation list (issuer-service only). At least
-    /// 1: a verifier may have a late clock, or a list cached for a day.
+    /// How many days after a credential expires to delete it
+    /// (credential-service), or its record, which frees its place in the
+    /// revocation list (issuer-service). At least 1: a verifier may have a late
+    /// clock, or a list cached for a day.
     #[arg(
         long,
         env = "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS",
@@ -170,8 +171,8 @@ struct CommonArgs {
     vault: VaultArgs,
 }
 
-/// Where the identity keys and the issuer's state are kept across restarts.
-/// Without these flags both are new at each start.
+/// Where the identity keys, the issuer's state and the credentials received are
+/// kept across restarts. Without these flags all are lost at each restart.
 #[cfg(feature = "vault-oxnative")]
 #[derive(Debug, Clone, clap::Args)]
 struct VaultArgs {
@@ -324,9 +325,9 @@ async fn main() {
 
     if vault.is_none() {
         tracing::warn!(
-            "no vault configured: the identity keys and the issuer's state (holders, credential \
-             records, revocation list) are new at each start, and what this process signs stops \
-             verifying after a restart"
+            "no vault configured: the identity keys, the issuer's state (holders, credential \
+             records, revocation list) and the credentials received are lost at each restart, and \
+             what this process signs then stops verifying"
         );
     }
     let vault = vault.as_deref().unwrap_or(&EphemeralKeys);
@@ -396,7 +397,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    start_issuer(&state);
+    start_tasks(&state);
     let public = async { axum::serve(listener, router).await };
     let result = match admin {
         Some(admin) => tokio::select! {

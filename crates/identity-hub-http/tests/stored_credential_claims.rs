@@ -208,13 +208,16 @@ async fn a_presentation_leaves_out_expired_and_repeated_credentials(legacy: bool
         payload: json!(payload),
         format: "jwt".into(),
     };
-    state.store.store(StoredCredentialBatch {
-        issuer_pid: "issuer-pid".into(),
-        holder_pid: Some("holder-pid".into()),
-        status: "ISSUED".into(),
-        rejection_reason: None,
-        credentials: vec![container(&valid), container(&expired), container(&valid)],
-    });
+    state
+        .store
+        .store(StoredCredentialBatch {
+            issuer_pid: "issuer-pid".into(),
+            holder_pid: Some("holder-pid".into()),
+            status: "ISSUED".into(),
+            rejection_reason: None,
+            credentials: vec![container(&valid), container(&expired), container(&valid)],
+        })
+        .unwrap();
 
     let client = reqwest::Client::new();
     let sts: Value = client

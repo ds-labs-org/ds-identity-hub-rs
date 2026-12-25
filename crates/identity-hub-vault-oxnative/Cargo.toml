@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Persistent identity keys and issuer state for ds-identity-hub-rs, encrypted at rest in an oxnative vault column family."
+description = "Persistent identity keys, issuer state and received credentials for ds-identity-hub-rs, encrypted at rest in an oxnative vault column family."
 
 [dependencies]
 ds-dcp-core-rs = { workspace = true }

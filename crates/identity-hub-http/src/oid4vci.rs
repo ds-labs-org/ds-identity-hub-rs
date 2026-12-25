@@ -66,6 +66,7 @@ use identity_hub_core::oid4vci::{
     TxCodeDescription, build_client_assertion, build_dpop_proof, build_jwt_proof_for_client,
     inspect_jwt_proof, well_known_url,
 };
+use identity_hub_core::records::StoreError;
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::constant_time_eq;
 
@@ -923,6 +924,9 @@ pub enum WalletError {
     Upstream(String),
     #[error("issued credential rejected: {0}")]
     Rejected(String),
+    /// The offer is used up all the same: a new one is needed.
+    #[error("the issued credentials could not be kept: {0}")]
+    Storage(#[from] StoreError),
 }
 
 impl WalletError {
@@ -931,6 +935,7 @@ impl WalletError {
             WalletError::InvalidOffer(_) => StatusCode::BAD_REQUEST,
             WalletError::Outbound(_) | WalletError::Rejected(_) => StatusCode::FORBIDDEN,
             WalletError::Upstream(_) => StatusCode::BAD_GATEWAY,
+            WalletError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -1332,7 +1337,7 @@ pub async fn redeem(
             status: "ISSUED".to_string(),
             rejection_reason: None,
             credentials: containers,
-        });
+        })?;
     }
     tracing::info!(
         issuer = %offer.credential_issuer,

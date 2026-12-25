@@ -154,17 +154,20 @@ fn sign(identity: &ServiceIdentity, payload: Value) -> String {
 }
 
 fn seed_membership_credential(state: &AppState) {
-    state.store.store(StoredCredentialBatch {
-        issuer_pid: "issuer-pid-membership".to_string(),
-        holder_pid: Some("holder-pid".to_string()),
-        status: "ISSUED".to_string(),
-        rejection_reason: None,
-        credentials: vec![CredentialContainer {
-            credential_type: "MembershipCredential".to_string(),
-            payload: json!(common::marked_credential(MEMBERSHIP_MARKER)),
-            format: "jwt".to_string(),
-        }],
-    });
+    state
+        .store
+        .store(StoredCredentialBatch {
+            issuer_pid: "issuer-pid-membership".to_string(),
+            holder_pid: Some("holder-pid".to_string()),
+            status: "ISSUED".to_string(),
+            rejection_reason: None,
+            credentials: vec![CredentialContainer {
+                credential_type: "MembershipCredential".to_string(),
+                payload: json!(common::marked_credential(MEMBERSHIP_MARKER)),
+                format: "jwt".to_string(),
+            }],
+        })
+        .unwrap();
 }
 
 /// Mints the outer Self-Issued ID Token a querying caller presents,

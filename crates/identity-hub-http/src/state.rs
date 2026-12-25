@@ -6,7 +6,7 @@ use identity_hub_core::identity::ServiceIdentity;
 use identity_hub_core::keys::{EphemeralKeys, KeyStoreError};
 use identity_hub_core::records::{StoreError, Table, Vault};
 use identity_hub_core::scope::ScopeMatcher;
-use identity_hub_core::store::InMemoryCredentialStore;
+use identity_hub_core::store::CredentialStore;
 use identity_hub_core::sts::StsConfig;
 
 use crate::config::{Config, Mode};
@@ -144,7 +144,7 @@ impl RequestTable {
     /// The saved processes. An APPROVED one with a credential was being
     /// delivered when the hub stopped: the holder may have it, so the process
     /// ends there and the credential keeps its record. Without a credential,
-    /// nothing was sent yet, and the delivery can start (`crate::start_issuer`).
+    /// nothing was sent yet, and the delivery can start (`crate::start_tasks`).
     /// If that end can't be saved (a full disk), the hub starts all the same:
     /// the next start comes to it again.
     pub fn load(
@@ -294,8 +294,9 @@ pub struct AppState {
     pub identity: ServiceIdentity,
     pub sts_config: StsConfig,
     pub scope_matcher: ScopeMatcher,
-    /// Storage API backing store (Credential Service mode).
-    pub store: InMemoryCredentialStore,
+    /// The credentials received (Credential Service mode), saved in the vault
+    /// if there is one.
+    pub store: CredentialStore,
     /// Issuance processes - in-flight/completed credential requests (Issuer
     /// Service mode), exposed both on DCP `GET /requests/<id>` and on the
     /// Issuer Admin API's `issuanceprocesses`,
@@ -322,7 +323,7 @@ pub struct AppState {
     pub holders: Mutex<HolderRegistry>,
     /// Issued-credential records and the StatusList2021 revocation list.
     pub issued: Mutex<IssuedCredentials>,
-    /// Where the four tables above are saved (Issuer Service mode, with a
+    /// Where the four tables of the issuer are saved (Issuer Service mode, with a
     /// vault).
     pub records: Records,
     pub http: reqwest::Client,
@@ -364,14 +365,15 @@ impl AppState {
         Self::with_vault(config, &EphemeralKeys).expect("an empty state is always valid")
     }
 
-    /// State with the identities, and in Issuer Service mode the issuer's
-    /// state, that `vault` holds. Fails rather than start without a part of it.
+    /// State with the identities, and the issuer's state or the credentials
+    /// received, that `vault` holds. Fails rather than start without a part of it.
     pub fn with_vault(config: Config, vault: &dyn Vault) -> Result<Self, VaultError> {
         let identity =
             ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), vault)?;
-        let records = match config.mode {
-            Mode::IssuerService => Records::new(vault.records(identity.own_did())?),
-            Mode::CredentialService => Records::default(),
+        let saved = vault.records(identity.own_did())?;
+        let (records, store) = match config.mode {
+            Mode::IssuerService => (Records::new(saved), CredentialStore::new()),
+            Mode::CredentialService => (Records::default(), CredentialStore::load(saved)?),
         };
         let scope_matcher = ScopeMatcher::new(&config.scope_pattern)
             .expect("configured scope pattern is a valid regex");
@@ -437,7 +439,7 @@ impl AppState {
             identity,
             sts_config,
             scope_matcher,
-            store: InMemoryCredentialStore::new(),
+            store,
             requests: Mutex::new(requests),
             delivery_semaphore: tokio::sync::Semaphore::new(MAX_IN_FLIGHT_DELIVERIES),
             definitions: Mutex::new(definitions),
@@ -459,12 +461,16 @@ impl AppState {
         self.config.mode
     }
 
-    /// Deletes the records of the credentials that expired at least
-    /// `Config::credential_retention_secs` before `now`, whose status-list
-    /// indexes become free, and the processes that ended as long ago and have
-    /// no credential left. Returns how many credentials.
+    /// Deletes what expired at least `Config::credential_retention_secs` before
+    /// `now`. In Credential Service mode, the credentials received; returns how
+    /// many deliveries. In Issuer Service mode, the records of the credentials,
+    /// whose status-list indexes become free, and the processes that ended as
+    /// long ago and have no credential left; returns how many credentials.
     pub fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let before = now.saturating_sub(self.config.credential_retention_secs);
+        if self.mode() == Mode::CredentialService {
+            return self.store.purge_expired(before);
+        }
         let mut requests = self.requests.lock().expect("requests lock poisoned");
         let mut issued = self.issued.lock().expect("issued lock poisoned");
         let (old, kept): (Vec<_>, Vec<_>) = issued.all().partition(|c| c.expires_at < before);

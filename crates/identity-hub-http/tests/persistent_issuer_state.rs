@@ -24,7 +24,7 @@ use identity_hub_core::identity::ServiceIdentity;
 use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
 use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use identity_hub_http::config::HolderApproval;
-use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_vault, start_issuer};
+use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_vault, start_tasks};
 use identity_hub_vault_oxnative::OxnativeVault;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -458,7 +458,7 @@ fn a_credential_being_delivered_at_a_crash_can_be_revoked() {
     });
     holders.block_on(async {
         let hub = boot(dir.path(), HolderApproval::Auto);
-        start_issuer(&hub.state);
+        start_tasks(&hub.state);
         let ended = hub.wait_for(&process, "ERRORED").await;
         let why = ended["errorDetail"].as_str().unwrap();
         assert!(why.contains("may have the credential"), "{why}");
@@ -483,7 +483,7 @@ fn a_delivery_not_begun_at_a_crash_is_made_after_it() {
     holder.answers(Answer::Accept);
     holders.block_on(async {
         let hub = boot(dir.path(), HolderApproval::Auto);
-        start_issuer(&hub.state);
+        start_tasks(&hub.state);
         hub.wait_for(&process, "DELIVERED").await;
         assert_eq!(holder.deliveries(), 1);
         let credentials = hub.query("credentials").await;
@@ -565,7 +565,7 @@ fn a_holder_rejected_during_its_delivery_gets_nothing_after_a_restart() {
     holder.answers(Answer::Accept);
     holders.block_on(async {
         let hub = boot(dir.path(), HolderApproval::Auto);
-        start_issuer(&hub.state);
+        start_tasks(&hub.state);
         hub.wait_for(&process, "ERRORED").await;
         assert_eq!(holder.deliveries(), 0);
         assert_eq!(hub.query("credentials").await, [json!(null); 0]);
@@ -745,7 +745,7 @@ async fn a_hub_starts_when_it_cannot_save_that_a_delivery_was_interrupted() {
     disk.full.store(true, Ordering::SeqCst);
 
     let hub = boot_on(&disk, HolderApproval::Auto);
-    start_issuer(&hub.state);
+    start_tasks(&hub.state);
     hub.wait_for(&process, "ERRORED").await;
     assert_eq!(hub.query("credentials").await.len(), 1);
     assert_eq!(hub.revoked().await, [0; 0], "the list is served");
@@ -762,7 +762,8 @@ fn refusal_to_start(disk: &Disk) -> String {
 
 #[test]
 fn a_record_that_cannot_be_read_stops_the_start() {
-    for table in Table::ALL {
+    // An issuer receives no credentials.
+    for table in Table::ALL.into_iter().filter(|t| *t != Table::Received) {
         let disk = Disk::default();
         let unreadable = (table, "broken".to_string(), b"{".to_vec());
         disk.records.lock().unwrap().push(unreadable);

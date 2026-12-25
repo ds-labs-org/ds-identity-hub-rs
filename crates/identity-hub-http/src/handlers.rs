@@ -530,13 +530,17 @@ async fn storage_write(
     ) {
         return validation_error_response(err);
     }
-    state.store.store(StoredCredentialBatch {
+    let batch = StoredCredentialBatch {
         issuer_pid: message.issuer_pid,
         holder_pid: Some(message.holder_pid),
         status: message.status,
         rejection_reason: message.rejection_reason,
         credentials: message.credentials,
-    });
+    };
+    if let Err(err) = state.store.store(batch) {
+        tracing::error!(error = %err, "a credential received could not be saved");
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     StatusCode::OK.into_response()
 }
 
