@@ -123,14 +123,22 @@ impl Vault for OxnativeVault {
             prefix: [RECORDS, did.as_bytes(), b"\0"].concat(),
             rows: Mutex::default(),
         };
+        // Reads are 10 to 20 times slower from tables that were never compacted:
+        // fjall can't always cache their filter, and then reads all of it for
+        // each key. Only speed is lost if this fails: damage is refused below.
+        let _ = self.db.compact(&self.keys);
         let mut rows = Rows::default();
         for table in Table::ALL {
+            let mut records = Vec::new();
             for row in store.read(table)? {
                 rows.next = rows.next.max(row.number + 1);
-                if rows.numbers.insert((table, row.id), row.number).is_some() {
+                let id = row.id.clone();
+                if rows.numbers.insert((table, id), row.number).is_some() {
                     return Err(StoreError(format!("{did}: two {table:?} have the same id")));
                 }
+                records.push((row.id, row.record));
             }
+            rows.unread.insert(table, records);
         }
         *store.rows.lock().unwrap_or_else(PoisonError::into_inner) = rows;
         Ok(Box::new(store))
@@ -150,6 +158,9 @@ struct OxnativeRecords {
 struct Rows {
     numbers: HashMap<(Table, String), u64>,
     next: u64,
+    /// What `records` read, until it is loaded or something changes: a
+    /// startup reads each record once.
+    unread: HashMap<Table, Vec<(String, Vec<u8>)>>,
     /// A commit failed: what is on disk is no longer known.
     failed: bool,
 }
@@ -217,6 +228,11 @@ impl OxnativeRecords {
 
 impl RecordStore for OxnativeRecords {
     fn load(&self, table: Table) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(records) = rows.unread.remove(&table) {
+            return Ok(records);
+        }
+        drop(rows);
         let rows = self.read(table)?;
         Ok(rows.into_iter().map(|row| (row.id, row.record)).collect())
     }
@@ -230,6 +246,7 @@ impl RecordStore for OxnativeRecords {
         }
         // Until the end: a panic on the way counts as a failure.
         rows.failed = true;
+        rows.unread.clear();
         self.write(&mut rows, changes)
             .map_err(|e| StoreError(e.to_string()))?;
         rows.failed = false;

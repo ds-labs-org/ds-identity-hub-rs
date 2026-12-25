@@ -289,3 +289,28 @@ fn neither_records_nor_their_ids_are_on_disk_in_clear() {
     assert!(on_disk(&fixture.vault(), DID.as_bytes()), "control");
     assert!(!on_disk(&fixture.vault(), b"jane"));
 }
+
+#[test]
+fn loading_again_or_after_a_commit_gives_what_is_saved() {
+    let fixture = Fixture::new();
+    let records = fixture.open().records(DID).unwrap();
+    let changes = [
+        put(Table::Holders, "a", "1"),
+        put(Table::Credentials, "c", "1"),
+    ];
+    records.commit(&changes).unwrap();
+    drop(records);
+
+    let records = fixture.open().records(DID).unwrap();
+    for _ in 0..2 {
+        assert_eq!(loaded(&*records, Table::Holders), pairs(&[("a", "1")]));
+    }
+    // Credentials were read at startup, but not loaded yet.
+    let changes = [
+        put(Table::Holders, "a", "2"),
+        put(Table::Credentials, "c", "2"),
+    ];
+    records.commit(&changes).unwrap();
+    assert_eq!(loaded(&*records, Table::Holders), pairs(&[("a", "2")]));
+    assert_eq!(loaded(&*records, Table::Credentials), pairs(&[("c", "2")]));
+}
