@@ -17,6 +17,10 @@ identity-hub-core = { path = "../identity-hub-core", default-features = false }
 oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c", features = ["vault"] }
 zeroize = "1.8"
 
+# The free space of a disk.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 

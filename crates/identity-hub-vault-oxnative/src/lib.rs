@@ -60,23 +60,38 @@ impl OxnativeVault {
     pub fn open(path: &Path, key_file: &Path) -> Result<Self, KeyStoreError> {
         // First, so that a refused key file leaves no vault behind.
         let key = read_key_file(key_file)?;
-        let error = |e| KeyStoreError(format!("vault {}: {e}", path.display()));
-        let db = Db::open_read_write_with_vault(
-            path,
-            vec![ColumnFamilyDefinition {
-                name: KEYS_CF,
-                use_iter: false,
-                min_prefix_size: 0,
-                unordered_writes: false,
-            }],
-            DbOptions::default(),
-            VaultOptions {
-                key,
-                vault_column_families: vec![KEYS_CF],
-            },
-        )
-        .map_err(error)?;
-        let keys = db.column_family(KEYS_CF).map_err(error)?;
+        let error = |e: oxnative::KvError| KeyStoreError(format!("vault {}: {e}", path.display()));
+        let open = || {
+            let db = Db::open_read_write_with_vault(
+                path,
+                vec![ColumnFamilyDefinition {
+                    name: KEYS_CF,
+                    use_iter: false,
+                    min_prefix_size: 0,
+                    unordered_writes: false,
+                }],
+                DbOptions::default(),
+                VaultOptions {
+                    key: key.clone(),
+                    vault_column_families: vec![KEYS_CF],
+                },
+            )?;
+            let keys = db.column_family(KEYS_CF)?;
+            Ok((db, keys))
+        };
+        let (mut db, mut keys) = open().map_err(error)?;
+        // Reads are 10 to 20 times slower from tables that were never compacted:
+        // fjall can't always cache their filter, and then reads all of it for
+        // each key.
+        if has_room_to_compact(path) {
+            // Only speed is lost if this fails: `records` refuses damage.
+            let _ = db.compact(&keys);
+            // Opening deletes the tables that are no longer used: the former
+            // ones, or those of a compaction that failed, which can have
+            // filled the disk.
+            drop((db, keys));
+            (db, keys) = open().map_err(error)?;
+        }
         Ok(Self {
             db,
             keys,
@@ -269,6 +284,38 @@ fn decode(value: &[u8]) -> Option<(String, Vec<u8>)> {
     let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
     let (id, record) = rest.split_at_checked(length)?;
     Some((String::from_utf8(id.to_vec()).ok()?, record.to_vec()))
+}
+
+/// Whether the disk has twice the size of the vault free: compacting writes its
+/// tables again before the former ones are deleted. `false` if unknown.
+#[cfg(unix)]
+fn has_room_to_compact(vault: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    /// On disk: a journal is mostly a hole.
+    fn size(dir: &Path) -> std::io::Result<u64> {
+        let mut total = 0;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            total += if metadata.is_dir() {
+                size(&entry.path())?
+            } else {
+                metadata.blocks() * 512
+            };
+        }
+        Ok(total)
+    }
+
+    let (Ok(size), Ok(disk)) = (size(vault), rustix::fs::statvfs(vault)) else {
+        return false;
+    };
+    disk.f_bavail.saturating_mul(disk.f_frsize) >= size.saturating_mul(2)
+}
+
+#[cfg(not(unix))]
+fn has_room_to_compact(_vault: &Path) -> bool {
+    false
 }
 
 fn read_key_file(path: &Path) -> Result<VaultKey, KeyStoreError> {

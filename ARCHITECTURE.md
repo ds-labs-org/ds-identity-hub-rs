@@ -1207,6 +1207,12 @@ also gives the `RecordStore` of a DID. All records are read once, at startup,
 before anything is served; the hub then works in memory (`identity-hub-http`'s
 `persistence.rs`). So starting takes longer the more records there are.
 
+Opening the vault compacts its tables, which makes reading them 10 to 20 times
+faster. That writes them all again before the former ones are deleted, so it is
+done only if the disk has twice the size of the vault free; else
+starting is just slower. The vault is then opened again, which deletes the tables
+no longer used, those of a compaction that failed included.
+
 Decisions:
 
 - **Saved before it counts.** A change is on disk (`fsync`) before it is made
