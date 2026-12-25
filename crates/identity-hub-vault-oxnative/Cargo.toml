@@ -14,12 +14,8 @@ identity-hub-core = { path = "../identity-hub-core", default-features = false }
 # main, where the `vault` feature is merged. The Oxigraph fork is not needed:
 # this store is key-value, and the fork's own vaulted graphs are not wired
 # into its public API yet.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c", features = ["vault"] }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "a55baf272f7a855aef65a5504fdf80794e31d9d9", features = ["vault"] }
 zeroize = "1.8"
-
-# The free space of a disk.
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"

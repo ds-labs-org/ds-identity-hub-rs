@@ -130,7 +130,7 @@ identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
 ```
 
 (or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
-per running hub, on a local disk: on NFS, a hub killed while it starts could leave
+per running hub, on a local disk: on NFS, a killed hub could leave
 a file that stops the vault from opening. Back up the vault and the key file
 separately: together they give the private keys, and without the key file the
 identities are lost.
