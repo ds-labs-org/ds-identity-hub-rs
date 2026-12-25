@@ -156,11 +156,13 @@ struct CommonArgs {
     #[arg(long, env = "IDENTITY_HUB_ISSUER_CONFIG")]
     issuer_config: Option<std::path::PathBuf>,
     /// How many days after a credential expires to delete its record, which
-    /// frees its place in the revocation list (issuer-service only).
+    /// frees its place in the revocation list (issuer-service only). At least
+    /// 1: a verifier may have a late clock, or a list cached for a day.
     #[arg(
         long,
         env = "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS",
-        default_value_t = DEFAULT_CREDENTIAL_RETENTION_DAYS
+        default_value_t = DEFAULT_CREDENTIAL_RETENTION_DAYS,
+        value_parser = clap::value_parser!(u64).range(1..)
     )]
     credential_retention_days: u64,
     #[cfg(feature = "vault-oxnative")]
@@ -779,6 +781,25 @@ mod oid4vci_flag_tests {
             let parsed = Cli::try_parse_from(argv).is_ok();
             assert_eq!(parsed, cfg!(feature = "oid4vci"), "{flag:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_retention_tests {
+    use super::*;
+
+    fn days(extra: &[&str]) -> Option<u64> {
+        let argv = ["identity-hub", "issuer-service", "--sts-client-secret", "s"];
+        let cli = Cli::try_parse_from(argv.iter().chain(extra)).ok()?;
+        let (CliMode::IssuerService(args) | CliMode::CredentialService(args)) = cli.mode;
+        Some(args.credential_retention_days)
+    }
+
+    #[test]
+    fn it_is_a_week_unless_set_and_never_nothing() {
+        assert_eq!(days(&[]), Some(7));
+        assert_eq!(days(&["--credential-retention-days", "1"]), Some(1));
+        assert_eq!(days(&["--credential-retention-days", "0"]), None);
     }
 }
 

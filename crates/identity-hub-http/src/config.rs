@@ -13,7 +13,7 @@ pub const DEFAULT_ADMIN_BIND: &str = "127.0.0.1:8182";
 /// Default `--participant-context-id`.
 pub const DEFAULT_PARTICIPANT_CONTEXT_ID: &str = "issuer";
 /// Default `--credential-retention-days`.
-pub const DEFAULT_CREDENTIAL_RETENTION_DAYS: u64 = 30;
+pub const DEFAULT_CREDENTIAL_RETENTION_DAYS: u64 = 7;
 pub const SECS_PER_DAY: u64 = 24 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

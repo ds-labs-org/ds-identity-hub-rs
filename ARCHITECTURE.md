@@ -1234,10 +1234,10 @@ Decisions:
 - **Configuration and admin API.** Only definitions changed, added or deleted
   on the admin API are saved. They win over `--issuer-config`, with a
   warning at startup; the others follow the file.
-- **Records are deleted 30 days after the credential expires**
-  (`--credential-retention-days`), at startup and every hour. The index
-  is then free, which bounds what the list can hold: with 30 days and
-  credentials of one hour, some 4,300 issued a day. Processes that ended as
+- **Records are deleted 7 days after the credential expires**
+  (`--credential-retention-days`, at least 1), at startup and every hour. The index
+  is then free, which bounds what the list can hold: with 7 days and
+  credentials of one hour, some 18,700 issued a day. Processes that ended as
   long ago go too, unless a credential still refers to them. Holders stay: they
   are decisions.
 - **One column family for keys and records.** oxnative fixes the set of

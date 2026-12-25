@@ -218,7 +218,7 @@ Bits are given at random. A record is made before its credential is sent; its
 it: after a timeout, or any answer but a 2xx. It can be revoked like any other.
 Over OID4VCI `deliveryConfirmed` is always `true`, since the credential is the
 answer to the holder's own request. A credential that could not be sent leaves
-no record. Records are deleted 30 days after their credential expires
+no record. Records are deleted 7 days after their credential expires
 (`--credential-retention-days`), which frees their bit.
 
 All of this state is lost on restart, unless the hub has a vault (see
@@ -381,7 +381,7 @@ Issuer Admin API flags (issuer-service only):
 | `--admin-token <token>` / env `IDENTITY_HUB_ADMIN_TOKEN` | unset | bearer token; unset or empty = no admin listener |
 | `--participant-context-id <id>` | `issuer` | the one `{pc}` the admin API answers to |
 | `--holder-approval auto\|manual` | `auto` | approval policy for unknown DIDs |
-| `--credential-retention-days <n>` / env `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `30` | when a credential's record is deleted, in days after it expires |
+| `--credential-retention-days <n>` / env `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `7` | when a credential's record is deleted, in days after it expires; at least 1 |
 | `--issuer-config <file>` / env `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | the credentials to issue |
 
 OID4VCI round trip between the two. Start the Credential Service with
