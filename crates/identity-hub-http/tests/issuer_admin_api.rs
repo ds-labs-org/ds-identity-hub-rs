@@ -1583,8 +1583,8 @@ async fn failed_delivery_must_not_burn_status_list_indexes() {
     let records = hub.query("credentials", json!({})).await;
     assert_eq!(records.len(), 1);
     assert_eq!(
-        records[0]["statusListIndex"],
-        json!(0),
+        hub.state.issued.lock().unwrap().status_list.taken(),
+        1,
         "the ERRORED request (no record) must give its index back"
     );
 }

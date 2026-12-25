@@ -34,9 +34,10 @@ clap = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 chrono = { workspace = true }
+rand = { workspace = true }
 
 [features]
-default = ["vc11", "oid4vci"]
+default = ["vc11", "oid4vci", "vault-oxnative"]
 # OpenID for Verifiable Credential Issuance: the issuer's and the wallet's
 # endpoints and the `--oid4vci-*` flags. On by default; without it the hub
 # issues and receives credentials over DCP only.
@@ -50,9 +51,9 @@ vc11 = ["identity-hub-core/vc11"]
 # without it the binary has no registry flags and does not depend on
 # trusted-issuers-core.
 trusted-issuers-registry = ["dep:trusted-issuers-core"]
-# Identity keys kept across restarts in an encrypted oxnative vault
-# (`--vault-path`, `--vault-key-file`). Off by default: without it the binary
-# has no vault flags, and its keys are new at each start.
+# Identity keys and issuer state kept across restarts in an encrypted oxnative
+# vault (`--vault-path`, `--vault-key-file`). On by default; without it the
+# binary has no vault flags, and all of that is new at each start.
 vault-oxnative = ["dep:identity-hub-vault-oxnative"]
 
 [dev-dependencies]

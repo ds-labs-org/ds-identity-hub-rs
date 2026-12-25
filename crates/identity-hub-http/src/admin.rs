@@ -17,7 +17,8 @@
 //! Always JSON `{"error": "..."}`: `400` malformed body / missing field /
 //! invalid value, `401` missing or wrong token, `404` unknown id (or a
 //! participant context other than this hub's), `409` duplicate or rule
-//! violation, `503` a bounded table is full. Bodies are parsed by hand from
+//! violation, `503` a bounded table is full, `500` the change could not be
+//! saved. Bodies are parsed by hand from
 //! raw bytes rather than with axum's `Json` extractor, whose rejections are
 //! plain text with `415`/`422` statuses the contract does not allow.
 
@@ -44,9 +45,10 @@ use identity_hub_core::sts::constant_time_eq;
 
 use crate::handlers::spawn_delivery;
 use crate::issuer::{
-    CredentialDefinitionInput, Holder, HolderRegistration, HolderStatus, HolderUpdate, IssuerError,
-    ProcessState, QuerySpec,
+    CredentialDefinitionInput, Holder, HolderRegistration, HolderStatus, HolderUpdate,
+    IssuanceProcess, IssuerError, ProcessState, QuerySpec,
 };
+use crate::persistence::Changes;
 use crate::state::AppState;
 
 const PREFIX: &str = "/v1alpha/participants/{pc}";
@@ -137,6 +139,11 @@ impl IntoResponse for IssuerError {
             IssuerError::NotFound(m) => error(StatusCode::NOT_FOUND, m),
             IssuerError::Conflict(m) => error(StatusCode::CONFLICT, m),
             IssuerError::Full(m) => error(StatusCode::SERVICE_UNAVAILABLE, m),
+            // Already logged with its cause, which is not the console's.
+            IssuerError::Storage(_) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the change could not be saved, and was not made",
+            ),
         }
     }
 }
@@ -277,7 +284,7 @@ async fn create_definition(State(state): State<Arc<AppState>>, body: Bytes) -> R
         Err(err) => return err.into_response(),
     };
     let mut catalog = state.definitions.lock().expect("definitions lock poisoned");
-    match catalog.create(definition.clone()) {
+    match catalog.create(definition.clone(), &state.records) {
         Ok(()) => (StatusCode::CREATED, Json(definition)).into_response(),
         Err(err) => err.into_response(),
     }
@@ -298,9 +305,9 @@ async fn update_definition(State(state): State<Arc<AppState>>, body: Bytes) -> R
     // As in EDC, an update that names no format keeps the one it has.
     if !names_format && let Some(existing) = catalog.get(&definition.id) {
         definition.format = existing.format;
-        definition.profile = existing.profile;
+        definition.profile = existing.profile.clone();
     }
-    match catalog.update(definition) {
+    match catalog.update(definition, &state.records) {
         Ok(updated) => Json(updated).into_response(),
         Err(err) => err.into_response(),
     }
@@ -350,8 +357,10 @@ async fn delete_definition(
             format!("credential definition '{id}' is referenced by an active issuance process"),
         );
     }
-    catalog.remove(&id);
-    StatusCode::NO_CONTENT.into_response()
+    match catalog.remove(&id, &state.records) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(err) => IssuerError::from(err).into_response(),
+    }
 }
 
 async fn query_definitions(State(state): State<Arc<AppState>>, body: Bytes) -> Response {
@@ -399,7 +408,7 @@ async fn register_holder(State(state): State<Arc<AppState>>, body: Bytes) -> Res
         .holders
         .lock()
         .expect("holders lock poisoned")
-        .insert(holder)
+        .insert(holder, &state.records)
     {
         Ok(holder) => (StatusCode::CREATED, Json(holder)).into_response(),
         Err(err) => err.into_response(),
@@ -412,7 +421,7 @@ async fn update_holder(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
         Err(err) => return err.into_response(),
     };
     let mut holders = state.holders.lock().expect("holders lock poisoned");
-    let Some(holder) = holders.get_mut(&update.holder_id) else {
+    let Some(mut holder) = holders.get(&update.holder_id).cloned() else {
         return error(
             StatusCode::NOT_FOUND,
             format!("no holder '{}'", update.holder_id),
@@ -424,7 +433,11 @@ async fn update_holder(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
     if let Some(properties) = update.properties {
         holder.properties = properties;
     }
-    Json(holder.clone()).into_response()
+    if let Err(err) = state.records.save(Changes::default().holder(&holder)) {
+        return IssuerError::from(err).into_response();
+    }
+    holders.replace(holder.clone());
+    Json(holder).into_response()
 }
 
 async fn get_holder(
@@ -467,17 +480,14 @@ fn decide_holder(
     next: ProcessState,
 ) -> Result<(Holder, Vec<String>), IssuerError> {
     let mut holders = state.holders.lock().expect("holders lock poisoned");
-    let Some(holder) = holders.get_mut(holder_id) else {
+    let Some(mut holder) = holders.get(holder_id).cloned() else {
         return Err(IssuerError::NotFound(format!("no holder '{holder_id}'")));
     };
     holder.status = status;
     let now = now_secs();
-    let mut moved = Vec::new();
-    for process in state
-        .requests
-        .lock()
-        .expect("requests lock poisoned")
-        .iter_mut()
+    let mut requests = state.requests.lock().expect("requests lock poisoned");
+    let moved: Vec<IssuanceProcess> = requests
+        .iter()
         .filter(|p| {
             p.holder_id == holder_id
                 && (p.state == ProcessState::Submitted
@@ -485,11 +495,22 @@ fn decide_holder(
                         && p.state == ProcessState::Approved
                         && !p.delivery_started))
         })
-    {
-        process.transition(next, now);
-        moved.push(process.id.clone());
+        .cloned()
+        .map(|mut process| {
+            process.transition(next, now);
+            process
+        })
+        .collect();
+    let changes = Changes::default().holder(&holder);
+    state
+        .records
+        .save(moved.iter().fold(changes, Changes::process))?;
+    holders.replace(holder.clone());
+    let ids = moved.iter().map(|process| process.id.clone()).collect();
+    for process in moved {
+        requests.replace(process);
     }
-    Ok((holder.clone(), moved))
+    Ok((holder, ids))
 }
 
 async fn approve_holder(
@@ -590,13 +611,10 @@ async fn revoke_credential(
         .issued
         .lock()
         .expect("issued lock poisoned")
-        .revoke(&id)
+        .revoke(&id, &state.records)
     {
-        Some(record) => Json(record).into_response(),
-        None => error(
-            StatusCode::NOT_FOUND,
-            format!("no issued credential '{id}'"),
-        ),
+        Ok(record) => Json(record).into_response(),
+        Err(err) => err.into_response(),
     }
 }
 

@@ -5,7 +5,7 @@
 //! payload is the credential. `vc11-sl2021/jwt` is VC Data Model 1.1, whose
 //! credential is the JWT's `vc` claim; it needs the `vc11` Cargo feature.
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 /// `@context` of VC Data Model 2.0, which also defines the Bitstring Status
@@ -72,6 +72,15 @@ impl CredentialFormat {
 impl Serialize for CredentialFormat {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for CredentialFormat {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        Self::parse(&label).ok_or_else(|| {
+            serde::de::Error::custom(format!("this build does not support the format '{label}'"))
+        })
     }
 }
 

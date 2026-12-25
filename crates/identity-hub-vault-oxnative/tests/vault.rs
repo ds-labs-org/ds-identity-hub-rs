@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use identity_hub_core::keys::KeyStore;
+use identity_hub_core::records::{Change, RecordStore, Table, Vault};
 use identity_hub_vault_oxnative::OxnativeVault;
 use tempfile::TempDir;
 
@@ -191,4 +192,100 @@ fn a_key_file_open_to_everyone_is_refused() {
     // process.
     write_key(&fixture.key_file(), &[7; 32], 0o440);
     fixture.open();
+}
+
+fn put(table: Table, id: &str, record: &str) -> Change {
+    Change::Put {
+        table,
+        id: id.into(),
+        record: record.into(),
+    }
+}
+
+fn delete(table: Table, id: &str) -> Change {
+    Change::Delete {
+        table,
+        id: id.into(),
+    }
+}
+
+fn loaded(records: &dyn RecordStore, table: Table) -> Vec<(String, String)> {
+    let records = records.load(table).unwrap().into_iter();
+    records
+        .map(|(id, record)| (id, String::from_utf8(record).unwrap()))
+        .collect()
+}
+
+fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    let expected = expected.iter();
+    expected
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect()
+}
+
+#[test]
+fn records_survive_a_restart_in_the_order_they_were_created() {
+    let fixture = Fixture::new();
+    {
+        // As a vault from before there were records: with a key only.
+        let vault = fixture.open();
+        vault.load_or_create(DID).unwrap();
+    }
+    {
+        let records = fixture.open().records(DID).unwrap();
+        records
+            .commit(&[
+                put(Table::Holders, "z", "1"),
+                put(Table::Holders, "a", "2"),
+                put(Table::Credentials, "a", "other table"),
+            ])
+            .unwrap();
+        records
+            .commit(&[put(Table::Holders, "m", "3"), put(Table::Holders, "z", "4")])
+            .unwrap();
+        records
+            .commit(&[delete(Table::Holders, "a"), delete(Table::Holders, "none")])
+            .unwrap();
+    }
+    {
+        let records = fixture.open().records(DID).unwrap();
+        let expected = pairs(&[("z", "4"), ("m", "3")]);
+        assert_eq!(loaded(&*records, Table::Holders), expected);
+        // Numbering goes on where it was.
+        records.commit(&[put(Table::Holders, "b", "5")]).unwrap();
+    }
+    let vault = fixture.open();
+    let records = vault.records(DID).unwrap();
+    let expected = pairs(&[("z", "4"), ("m", "3"), ("b", "5")]);
+    assert_eq!(loaded(&*records, Table::Holders), expected);
+    let expected = pairs(&[("a", "other table")]);
+    assert_eq!(loaded(&*records, Table::Credentials), expected);
+    vault.load_or_create(DID).unwrap();
+}
+
+#[test]
+fn each_did_has_its_own_records() {
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    let mine = vault.records(DID).unwrap();
+    // A DID that starts with another one.
+    let longer = vault.records(&format!("{DID}2")).unwrap();
+    mine.commit(&[put(Table::Holders, "a", "mine")]).unwrap();
+    longer
+        .commit(&[put(Table::Holders, "a", "longer")])
+        .unwrap();
+    assert_eq!(loaded(&*mine, Table::Holders), pairs(&[("a", "mine")]));
+    assert_eq!(loaded(&*longer, Table::Holders), pairs(&[("a", "longer")]));
+}
+
+#[test]
+fn neither_records_nor_their_ids_are_on_disk_in_clear() {
+    let fixture = Fixture::new();
+    let records = fixture.open().records(DID).unwrap();
+    records
+        .commit(&[put(Table::Holders, "jane-doe", "did:web:jane.example")])
+        .unwrap();
+    drop(records);
+    assert!(on_disk(&fixture.vault(), DID.as_bytes()), "control");
+    assert!(!on_disk(&fixture.vault(), b"jane"));
 }

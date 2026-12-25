@@ -115,13 +115,14 @@ in the registry reaches the hub within about a quarter of the registry's
 snapshot TTL. Without a snapshot that verifies and has not expired, nobody
 is trusted; a failed refresh keeps the cached snapshot until it expires.
 
-### Persistent identity keys
+### Persistent keys and issuer state
 
-By default the hub's keys are new at each start. The `vault-oxnative` Cargo
-feature, off by default, keeps them in an encrypted directory:
+By default the hub's keys, and the issuer's holders, credential records and
+revocation list, are new at each start. A vault, an encrypted directory, keeps
+them:
 
 ```sh
-cargo build --release -p identity-hub-http --features vault-oxnative
+cargo build --release -p identity-hub-http
 (umask 077; head -c 32 /dev/urandom > /etc/identity-hub/vault.key)   # once
 identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
   --vault-key-file /etc/identity-hub/vault.key ...
@@ -129,9 +130,12 @@ identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
 
 (or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
 per running hub. Back up the vault and the key file separately: together they
-give the private keys, and without the key file the identities are lost. The
-issuer's revocation list is not persisted yet: after a restart, a revoked
-credential is valid again until it expires.
+give the private keys, and without the key file the identities are lost.
+
+**Restoring a backup undoes the revocations made since**: revoke those
+credentials again. If a change can't be saved (a full disk), the hub answers
+`500` and refuses all changes until it is restarted. A Credential Service only
+keeps its keys, not yet the credentials it stores.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for exactly what's implemented,
 simplified, or out of scope, and for a real, date-stamped conformance run
@@ -151,8 +155,8 @@ section 1; tests are in `crates/identity-hub-http/tests/issuer_admin_api.rs`.
   `IDENTITY_HUB_ADMIN_TOKEN`). No token, no listener.
 - Every request needs `Authorization: Bearer <admin token>`; otherwise
   `401 {"error": ...}`. All errors are JSON `{"error"}`: `400` malformed or
-  invalid body, `404` unknown id, `409` duplicate or rule violation, `503`
-  a capped table is full.
+  invalid body, `404` unknown id, `409` duplicate or rule violation, `500`
+  the change could not be saved, `503` a capped table is full.
 - Single tenant: `{pc}` is the base64 (standard or url-safe, padded or
   not) of `--participant-context-id` (default `issuer`, i.e. `aXNzdWVy`);
   anything else is `404`.
@@ -205,7 +209,14 @@ most significant bit first, and is served in the shape of each data model:
 | VC 2.0 | `BitstringStatusListEntry` | `<base>/statuslist/bitstring`, valid 24 hours |
 | VC 1.1 | `StatusList2021Entry` | `<base>/statuslist/revocation` |
 
-All of this state is in memory and lost on restart.
+Bits are given at random. A record is made before its credential is sent; its
+`deliveryConfirmed` is `false` while the hub doesn't know that the holder has
+it, for example after a timeout. It can be revoked like any other. Records are
+deleted 30 days after their credential expires
+(`--credential-retention-days`), which frees their bit.
+
+All of this state is lost on restart, unless the hub has a vault (see
+"Persistent keys and issuer state").
 
 ## Crates
 
@@ -339,19 +350,21 @@ asks for `VC1_0_JWT`. See "Leaving features out" to build it that way.
 
 ### Leaving features out
 
-Two Cargo features are on by default, and can be left out of a build:
+Three Cargo features are on by default, and can be left out of a build:
 
 | Feature | Without it |
 |---|---|
 | `vc11` | VC 2.0 credentials only |
 | `oid4vci` | DCP only: neither the issuer's nor the wallet's OID4VCI endpoints exist, and the hub does not start with an `--oid4vci-*` flag |
+| `vault-oxnative` | nothing is kept across restarts, and the hub does not start with a `--vault-*` flag |
 
-`--no-default-features` leaves both out; name the one to keep:
+`--no-default-features` leaves them all out; name those to keep:
 
 ```sh
-cargo build --release -p identity-hub-http --no-default-features                     # neither
-cargo build --release -p identity-hub-http --no-default-features --features oid4vci  # no VC 1.1
-cargo build --release -p identity-hub-http --no-default-features --features vc11     # no OID4VCI
+cargo build --release -p identity-hub-http --no-default-features                                    # none
+cargo build --release -p identity-hub-http --no-default-features --features oid4vci,vault-oxnative  # no VC 1.1
+cargo build --release -p identity-hub-http --no-default-features --features vc11,vault-oxnative     # no OID4VCI
+cargo build --release -p identity-hub-http --no-default-features --features vc11,oid4vci            # no vault
 ```
 
 Issuer Admin API flags (issuer-service only):
@@ -362,6 +375,7 @@ Issuer Admin API flags (issuer-service only):
 | `--admin-token <token>` / env `IDENTITY_HUB_ADMIN_TOKEN` | unset | bearer token; unset or empty = no admin listener |
 | `--participant-context-id <id>` | `issuer` | the one `{pc}` the admin API answers to |
 | `--holder-approval auto\|manual` | `auto` | approval policy for unknown DIDs |
+| `--credential-retention-days <n>` / env `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `30` | when a credential's record is deleted, in days after it expires |
 | `--issuer-config <file>` / env `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | the credentials to issue |
 
 OID4VCI round trip between the two. Start the Credential Service with

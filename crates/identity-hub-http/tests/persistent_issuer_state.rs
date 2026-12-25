@@ -8,6 +8,7 @@
 
 use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use dcp_core::{decode_jws_unverified, now_secs, sign_jws};
+use dcp_core::{DcpKeyPair, decode_jws_unverified, now_secs, sign_jws};
 use identity_hub_core::identity::ServiceIdentity;
+use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use identity_hub_http::config::HolderApproval;
-use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_keys};
+use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_vault, start_issuer};
 use identity_hub_vault_oxnative::OxnativeVault;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -67,8 +70,11 @@ fn open_vault(dir: &Path) -> OxnativeVault {
 }
 
 fn boot(dir: &Path, approval: HolderApproval) -> Hub {
-    let vault = open_vault(dir);
-    let (state, public) = build_with_keys(config(approval), &vault).unwrap();
+    boot_on(&open_vault(dir), approval)
+}
+
+fn boot_on(vault: &dyn Vault, approval: HolderApproval) -> Hub {
+    let (state, public) = build_with_vault(config(approval), vault).unwrap();
     let admin = build_admin(&state).unwrap();
     Hub {
         state,
@@ -183,10 +189,23 @@ fn index(credential: &Value) -> u64 {
     credential["statusListIndex"].as_u64().unwrap()
 }
 
+/// How a [`Holder`] answers.
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    Accept,
+    /// Takes the credential, but never answers.
+    Hang,
+    /// Its DID document is served once, then hangs.
+    HideDocument,
+    /// Takes the credential, but answers with this status.
+    Status(StatusCode),
+}
+
 /// A holder with a `did:web` document and a Storage API.
 struct Holder {
     identity: ServiceIdentity,
     received: Arc<Mutex<Vec<Value>>>,
+    answer: Arc<Mutex<Answer>>,
 }
 
 impl Holder {
@@ -197,19 +216,46 @@ impl Holder {
         let document = identity.did_document(&[("CredentialService", &format!("http://{addr}"))]);
         let received = Arc::new(Mutex::new(Vec::new()));
         let inbox = received.clone();
+        let answer = Arc::new(Mutex::new(Answer::Accept));
+        let (for_document, for_credentials) = (answer.clone(), answer.clone());
+        let served = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route(
                 "/holder/did.json",
-                get(move || async move { Json(document) }),
+                get(move || async move {
+                    let hidden = *for_document.lock().unwrap() == Answer::HideDocument;
+                    if hidden && served.fetch_add(1, Ordering::SeqCst) > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Json(document)
+                }),
             )
             .route(
                 "/credentials",
                 post(move |Json(message): Json<Value>| async move {
                     inbox.lock().unwrap().push(message);
+                    let answer = *for_credentials.lock().unwrap();
+                    match answer {
+                        Answer::Status(status) => status,
+                        Answer::Hang => std::future::pending().await,
+                        _ => StatusCode::OK,
+                    }
                 }),
             );
         tokio::spawn(async move { axum::serve(listener, app).await });
-        Self { identity, received }
+        Self {
+            identity,
+            received,
+            answer,
+        }
+    }
+
+    fn answers(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn deliveries(&self) -> usize {
+        self.received.lock().unwrap().len()
     }
 
     fn token(&self, audience: &str) -> String {
@@ -252,7 +298,10 @@ async fn a_credential_issued_before_the_restart_can_be_revoked() {
     let holder = Holder::spawn().await;
     let credential = boot(dir.path(), HolderApproval::Auto).issue(&holder).await;
     let hub = boot(dir.path(), HolderApproval::Auto);
-    assert_eq!(hub.query("credentials").await, [credential.clone()]);
+    assert_eq!(
+        hub.query("credentials").await,
+        std::slice::from_ref(&credential)
+    );
     assert_eq!(hub.revoke(&credential).await, StatusCode::OK);
     assert_eq!(hub.revoked().await, [index(&credential)]);
 }
@@ -296,7 +345,8 @@ async fn a_request_awaiting_approval_is_delivered_once_approved() {
         StatusCode::OK
     );
     hub.wait_for(&process, "DELIVERED").await;
-    assert_eq!(holder.received.lock().unwrap().len(), 1);
+    let received = holder.received.lock().unwrap().clone();
+    assert_eq!(received.len(), 1);
 }
 
 #[tokio::test]
@@ -306,22 +356,17 @@ async fn changes_to_the_credential_definitions_are_kept() {
         json!({
             "id": id, "credentialType": "ExtraCredential", "validity": validity,
             "attestations": ["membership"],
-            "mappings": [{"input": "membership", "output": "credentialSubject.membership"}],
+            "mappings": [{"input": "status", "output": "credentialSubject.status"}],
         })
     };
     let before = {
         let hub = boot(dir.path(), HolderApproval::Auto);
-        let attestation = hub.query("credentialdefinitions").await[0]["attestations"][0].clone();
-        let with_attestation = |mut d: Value| {
-            d["attestations"] = json!([attestation]);
-            d
-        };
         for id in ["kept", "deleted"] {
-            let new = with_attestation(definition(id, 60));
+            let new = definition(id, 60);
             let (status, body) = hub.admin(Method::POST, "/credentialdefinitions", new).await;
             assert_eq!(status, StatusCode::CREATED, "{body}");
         }
-        let changed = with_attestation(definition("kept", 120));
+        let changed = definition("kept", 120);
         let (status, _) = hub
             .admin(Method::PUT, "/credentialdefinitions", changed)
             .await;
@@ -338,4 +383,178 @@ async fn changes_to_the_credential_definitions_are_kept() {
     assert_eq!(before[0]["validity"], 120);
     let hub = boot(dir.path(), HolderApproval::Auto);
     assert_eq!(hub.query("credentialdefinitions").await, before);
+}
+
+/// Runs `until_crash` on a hub that then stops as a crash does: its tasks end
+/// where they are.
+fn crash<F: Future<Output = String>>(dir: &Path, until_crash: impl FnOnce(Hub) -> F) -> String {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async { until_crash(boot(dir, HolderApproval::Auto)).await })
+}
+
+#[test]
+fn a_credential_being_delivered_at_a_crash_can_be_revoked() {
+    let dir = vault_dir();
+    let holders = tokio::runtime::Runtime::new().unwrap();
+    let holder = holders.block_on(Holder::spawn());
+    holder.answers(Answer::Hang);
+    let process = crash(dir.path(), async |hub| {
+        let process = hub.request(&holder, MEMBERSHIP).await.unwrap();
+        while holder.deliveries() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        process
+    });
+    holders.block_on(async {
+        let hub = boot(dir.path(), HolderApproval::Auto);
+        start_issuer(&hub.state);
+        let ended = hub.wait_for(&process, "ERRORED").await;
+        let why = ended["errorDetail"].as_str().unwrap();
+        assert!(why.contains("may have the credential"), "{why}");
+        let credentials = hub.query("credentials").await;
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(credentials[0]["deliveryConfirmed"], false);
+        assert_eq!(hub.revoke(&credentials[0]).await, StatusCode::OK);
+        assert_eq!(hub.revoked().await, [index(&credentials[0])]);
+        assert_eq!(holder.deliveries(), 1, "not sent twice");
+    });
+}
+
+#[test]
+fn a_delivery_not_begun_at_a_crash_is_made_after_it() {
+    let dir = vault_dir();
+    let holders = tokio::runtime::Runtime::new().unwrap();
+    let holder = holders.block_on(Holder::spawn());
+    holder.answers(Answer::HideDocument);
+    let process = crash(dir.path(), async |hub| {
+        hub.request(&holder, MEMBERSHIP).await.unwrap()
+    });
+    holder.answers(Answer::Accept);
+    holders.block_on(async {
+        let hub = boot(dir.path(), HolderApproval::Auto);
+        start_issuer(&hub.state);
+        hub.wait_for(&process, "DELIVERED").await;
+        assert_eq!(holder.deliveries(), 1);
+        let credentials = hub.query("credentials").await;
+        assert_eq!(credentials[0]["deliveryConfirmed"], true);
+    });
+}
+
+#[tokio::test]
+async fn a_credential_the_holder_may_have_keeps_its_record() {
+    let holder = Holder::spawn().await;
+    // The first one takes as long as the hub waits for an answer.
+    for (answer, kept) in [
+        (Answer::Hang, true),
+        (Answer::Status(StatusCode::GATEWAY_TIMEOUT), true),
+        (Answer::Status(StatusCode::BAD_GATEWAY), true),
+        (Answer::Status(StatusCode::INTERNAL_SERVER_ERROR), false),
+        (Answer::Status(StatusCode::FORBIDDEN), false),
+    ] {
+        let hub = boot_on(&EphemeralKeys, HolderApproval::Auto);
+        holder.answers(answer);
+        let process = hub.request(&holder, MEMBERSHIP).await.unwrap();
+        hub.wait_for(&process, "ERRORED").await;
+        let credentials = hub.query("credentials").await;
+        assert_eq!(credentials.len(), usize::from(kept));
+        let taken = hub.state.issued.lock().unwrap().status_list.taken();
+        assert_eq!(taken, usize::from(kept));
+    }
+}
+
+#[tokio::test]
+async fn an_expired_credential_is_forgotten_after_the_retention_period() {
+    let dir = vault_dir();
+    let holder = Holder::spawn().await;
+    {
+        let hub = boot(dir.path(), HolderApproval::Auto);
+        let credential = hub.issue(&holder).await;
+        hub.revoke(&credential).await;
+        let retention = hub.state.config.credential_retention_secs;
+        let expiry = credential["expiresAt"].as_u64().unwrap();
+        assert_eq!(hub.state.purge_expired(expiry + retention), Ok(0));
+        assert_eq!(hub.query("issuanceprocesses").await.len(), 1);
+        assert_eq!(hub.revoked().await.len(), 1);
+
+        assert_eq!(hub.state.purge_expired(expiry + retention + 1), Ok(1));
+        assert_eq!(hub.revoked().await, [0; 0]);
+        assert_eq!(hub.state.issued.lock().unwrap().status_list.taken(), 0);
+    }
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    assert_eq!(hub.query("credentials").await.len(), 0);
+    assert_eq!(hub.query("issuanceprocesses").await.len(), 0);
+    assert_eq!(
+        hub.query("holders").await.len(),
+        1,
+        "a decision, not a trace"
+    );
+}
+
+/// A vault whose disk is full once `full` is set.
+struct FullDisk(Arc<AtomicBool>);
+
+impl KeyStore for FullDisk {
+    fn load_or_create(&self, did: &str) -> Result<DcpKeyPair, KeyStoreError> {
+        EphemeralKeys.load_or_create(did)
+    }
+}
+
+impl Vault for FullDisk {
+    fn records(&self, _: &str) -> Result<Box<dyn RecordStore>, StoreError> {
+        Ok(Box::new(Self(self.0.clone())))
+    }
+}
+
+impl RecordStore for FullDisk {
+    fn load(&self, _: Table) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        Ok(Vec::new())
+    }
+    fn commit(&self, _: &[Change]) -> Result<(), StoreError> {
+        match self.0.load(Ordering::SeqCst) {
+            true => Err(StoreError("no space left".into())),
+            false => Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_cannot_be_saved_is_refused_and_not_done() {
+    let full = Arc::new(AtomicBool::new(false));
+    let hub = boot_on(&FullDisk(full.clone()), HolderApproval::Auto);
+    let holder = Holder::spawn().await;
+    let credential = hub.issue(&holder).await;
+    let definitions = hub.query("credentialdefinitions").await;
+    full.store(true, Ordering::SeqCst);
+
+    let failure = StatusCode::INTERNAL_SERVER_ERROR;
+    assert_eq!(hub.revoke(&credential).await, failure);
+    assert_eq!(hub.revoked().await, [0; 0]);
+    assert_eq!(hub.request(&holder, MEMBERSHIP).await, Err(failure));
+    let id = credential["holderId"].as_str().unwrap();
+    let reject = format!("/holders/{id}/reject");
+    let definition = format!("/credentialdefinitions/{MEMBERSHIP}");
+    for (method, path, body) in [
+        (Method::POST, reject.as_str(), json!({})),
+        (Method::DELETE, &definition, json!({})),
+        (
+            Method::PUT,
+            "/holders",
+            json!({"holderId": id, "name": "x"}),
+        ),
+        (
+            Method::POST,
+            "/holders",
+            json!({"did": "did:web:x.example"}),
+        ),
+    ] {
+        let (status, body) = hub.admin(method, path, body).await;
+        assert_eq!(status, failure, "{path}: {body}");
+    }
+    assert_eq!(hub.query("credentials").await, [credential]);
+    assert_eq!(hub.query("credentialdefinitions").await, definitions);
+    let holders = hub.query("holders").await;
+    assert_eq!(holders.len(), 1);
+    assert_eq!(holders[0]["status"], "approved");
+    assert_eq!(holders[0]["name"], Value::Null);
+    assert_eq!(holder.deliveries(), 1);
 }

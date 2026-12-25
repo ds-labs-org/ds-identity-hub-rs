@@ -17,6 +17,7 @@ pub mod keys;
 pub mod messages;
 #[cfg(feature = "oid4vci")]
 pub mod oid4vci;
+pub mod records;
 pub mod scope;
 pub mod store;
 pub mod sts;
