@@ -86,8 +86,8 @@ impl OxnativeVault {
         if has_room_to_compact(path) {
             // Only speed is lost if this fails: `records` refuses damage.
             let _ = db.compact(&keys);
-            // Opening deletes the files that are no longer used: the former
-            // tables, or those of a compaction that failed, which can have
+            // Opening deletes the tables that are no longer used: the former
+            // ones, or those of a compaction that failed, which can have
             // filled the disk.
             drop((db, keys));
             (db, keys) = open().map_err(error)?;

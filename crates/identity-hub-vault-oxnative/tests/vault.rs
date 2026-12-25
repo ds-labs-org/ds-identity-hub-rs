@@ -419,6 +419,7 @@ fn table_files(fixture: &Fixture) -> usize {
         .count()
 }
 
+#[cfg(unix)]
 #[test]
 fn opening_compacts_the_tables_and_leaves_no_other() {
     let fixture = Fixture::new();
@@ -443,6 +444,50 @@ fn opening_compacts_the_tables_and_leaves_no_other() {
         assert_eq!(table_files(&fixture), 1);
         assert_eq!(loaded(&*records, Table::Credentials), pairs(&saved));
         records.commit(&[put(Table::Holders, "h", "1")]).unwrap();
+    }
+}
+
+/// It fails on an altered record, after it has written another: as when the
+/// disk is full, it leaves a table that is not complete.
+#[cfg(unix)]
+#[test]
+fn opening_deletes_what_a_failed_compaction_wrote() {
+    let fixture = Fixture::new();
+    drop(fixture.open());
+    {
+        let (db, keys) = raw(&fixture);
+        let mut file = db.new_sst_file_for(&keys).unwrap();
+        let large = [&b"\x01\0\0\0\x01a"[..], &[b'x'; 1 << 20]].concat();
+        file.insert(&raw_key(Table::Credentials, &[0; 8]), &large)
+            .unwrap();
+        file.insert(
+            &raw_key(Table::Credentials, &1_u64.to_be_bytes()),
+            b"\x01\0\0\0\x01b1",
+        )
+        .unwrap();
+        let file = file.finish().unwrap();
+        db.insert_stt_files(&[(keys.clone(), file)]).unwrap();
+    }
+    let tables = fixture.vault().join("fjall/keyspaces/2/tables");
+    let [table] = &files(&tables)[..] else {
+        panic!("not one table")
+    };
+    let mut bytes = fs::read(table).unwrap();
+    // The sealed value of the second record, as in the test above.
+    let start = raw_key(Table::Credentials, &[]);
+    let (at, _) = bytes
+        .windows(start.len())
+        .enumerate()
+        .filter(|(_, w)| *w == start)
+        .nth(1)
+        .unwrap();
+    bytes[at + start.len() + 30] ^= 1;
+    fs::write(table, &bytes).unwrap();
+
+    for _ in 0..2 {
+        drop(fixture.open());
+        assert_eq!(files(&tables), std::slice::from_ref(table));
+        assert!(fs::read(table).unwrap() == bytes);
     }
 }
 
