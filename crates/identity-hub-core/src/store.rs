@@ -1,10 +1,7 @@
 //! A Contreforts-backed semantic store of credentials accepted through the
 //! Storage API (`POST /credentials` on a Credential Service). Public
-//! surface (`new`/`store`/`all`/`credentials_of_types`, and
-//! `StoredCredentialBatch`'s own fields) is unchanged from this crate's
-//! original bare `Mutex<Vec<StoredCredentialBatch>>` - every existing call
-//! site in `identity-hub-http` compiles and behaves exactly as before.
-//! What changed is what backs it: `CredentialStore` now wraps a
+//! surface is close to this crate's original bare
+//! `Mutex<Vec<StoredCredentialBatch>>`. What changed is what backs it: `CredentialStore` now wraps a
 //! real, SPARQL-addressable RDF graph
 //! ([`identity_hub_graph::CredentialGraph`]) instead of a bare `Vec`, so a
 //! stored credential is a real triple, reachable through Contreforts'
@@ -150,10 +147,9 @@ impl CredentialStore {
         // More than the graph holds, if an earlier version held more.
         let excess = excess(&saved, MAX_CREDENTIAL_BATCHES);
         if !excess.is_empty() {
-            // If this fails, the next start comes to it again.
-            let _ = store
+            store
                 .records
-                .commit(&deletions(&excess).collect::<Vec<_>>());
+                .commit(&deletions(&excess).collect::<Vec<_>>())?;
         }
         for (saved, batch) in saved.iter().zip(batches) {
             if !excess.contains(&saved.id) {
@@ -194,7 +190,8 @@ impl CredentialStore {
     }
 
     /// Keeps `batch`: it is durable once this returns, if the hub has a vault.
-    /// Not kept if it can't be saved. When [`MAX_CREDENTIAL_BATCHES`] are
+    /// If it can't be saved, it isn't kept in memory, and only a restart shows
+    /// whether it is on disk (see [`RecordStore::commit`]). When [`MAX_CREDENTIAL_BATCHES`] are
     /// there, one is deleted for it (see [`excess`]).
     pub fn store(&self, batch: StoredCredentialBatch) -> Result<(), StoreError> {
         let id = Uuid::new_v4().to_string();

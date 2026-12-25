@@ -19,8 +19,10 @@ use axum::{Json, Router};
 use dcp_core::{DcpKeyPair, now_secs, sign_jws};
 use identity_hub_core::identity::ServiceIdentity;
 use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::messages::CredentialContainer;
 use identity_hub_core::records::{Change, NoRecords, RecordStore, StoreError, Table, Vault};
-use identity_hub_http::{AppState, Config, Mode, build_with_vault};
+use identity_hub_core::store::StoredCredentialBatch;
+use identity_hub_http::{AppState, Config, Mode, build_with_vault, start_tasks};
 use identity_hub_vault_oxnative::OxnativeVault;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -229,6 +231,41 @@ async fn a_received_credential_is_deleted_long_after_it_expired() {
     drop(wallet);
     let wallet = host.boot(dir.path(), issuer.own_did());
     assert!(wallet.state.store.all().is_empty());
+}
+
+#[tokio::test]
+async fn a_wallet_deletes_long_expired_credentials_when_it_starts() {
+    let dir = vault_dir();
+    let host = Host::spawn().await;
+    let issuer = spawn_issuer().await;
+    let wallet = host.boot(dir.path(), issuer.own_did());
+    let mut credential = common::vc2(issuer.own_did(), wallet.did(), "MembershipCredential");
+    credential["exp"] = json!(now_secs() - 8 * 24 * 3600);
+    let key = issuer.key_pair.signing_key();
+    let batch = StoredCredentialBatch {
+        issuer_pid: "issuer-pid".to_string(),
+        holder_pid: None,
+        status: "ISSUED".to_string(),
+        rejection_reason: None,
+        credentials: vec![CredentialContainer {
+            credential_type: "MembershipCredential".to_string(),
+            payload: json!(sign_jws(&credential, &key, issuer.own_key_id())),
+            format: "jwt".to_string(),
+        }],
+    };
+    wallet.state.store.store(batch).unwrap();
+    drop(wallet);
+
+    let wallet = host.boot(dir.path(), issuer.own_did());
+    assert_eq!(wallet.state.store.all().len(), 1);
+    start_tasks(&wallet.state);
+    for _ in 0..500 {
+        if wallet.state.store.all().is_empty() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("it is still there");
 }
 
 #[cfg(feature = "oid4vci")]

@@ -226,3 +226,35 @@ fn date(vc: &Value, name: &str) -> Result<Option<u64>, ()> {
     let date = chrono::DateTime::parse_from_rfc3339(date).map_err(|_| ())?;
     Ok(Some(date.timestamp().max(0) as u64))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_credential_ends_at_the_first_of_its_ends() {
+        const DATE: &str = "1970-01-01T00:01:40Z"; // 100
+        let vc2 = |ends: Value| {
+            let mut payload = ends;
+            payload["@context"] = json!([VC2_CONTEXT]);
+            payload
+        };
+        for (payload, end) in [
+            (vc2(json!({})), None),
+            (vc2(json!({"exp": 200})), Some(200)),
+            (vc2(json!({"validUntil": DATE})), Some(100)),
+            (vc2(json!({"exp": 200, "validUntil": DATE})), Some(100)),
+            (vc2(json!({"exp": 50, "validUntil": DATE})), Some(50)),
+            #[cfg(feature = "vc11")]
+            (json!({"exp": 200, "vc": {}}), Some(200)),
+        ] {
+            let credential = JwtCredential::read(&payload).unwrap();
+            assert_eq!(credential.ends_at(), end, "{payload}");
+            if let Some(end) = end {
+                assert!(credential.is_valid_at(end - 1, 0), "{payload}");
+                assert!(!credential.is_valid_at(end, 0), "{payload}");
+            }
+        }
+    }
+}

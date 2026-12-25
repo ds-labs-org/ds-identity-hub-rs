@@ -51,9 +51,9 @@ vc11 = ["identity-hub-core/vc11"]
 # without it the binary has no registry flags and does not depend on
 # trusted-issuers-core.
 trusted-issuers-registry = ["dep:trusted-issuers-core"]
-# Identity keys and issuer state kept across restarts in an encrypted oxnative
-# vault (`--vault-path`, `--vault-key-file`). On by default; without it the
-# binary has no vault flags, and all of that is new at each start.
+# Identity keys, issuer state and received credentials kept across restarts in an
+# encrypted oxnative vault (`--vault-path`, `--vault-key-file`). On by default;
+# without it the binary has no vault flags, and all of that is lost at each restart.
 vault-oxnative = ["dep:identity-hub-vault-oxnative"]
 
 [dev-dependencies]

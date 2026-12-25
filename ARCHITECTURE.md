@@ -1303,14 +1303,18 @@ in the same order and with the same ids. `CredentialStore` does both, so that no
 path can store a credential without saving it.
 
 - **Saved before it is accepted**, as for the issuer's state. If it can't be, the
-  Storage API answers `500` and nothing is kept: the issuer then doesn't take it
-  as delivered. Over OID4VCI, redeeming answers `500`, but the offer is used up:
+  Storage API answers `500` and the credential isn't presented: the issuer then
+  doesn't take it as delivered. If the disk failed at the very end, it can be there
+  all the same after a restart; the issuer can still revoke it. Over OID4VCI, redeeming answers `500`, but the offer is used up:
   a new one is needed. Every later change is refused until a restart.
 - **A record that can't be read stops the hub at startup**, rather than
   leave a credential out.
 - **Expired ones are deleted**, 7 days after (`--credential-retention-days`, as for
   the issuer's records), at startup and every hour. A delivery goes when all its
-  credentials have expired; one without an end that can be read stays.
+  credentials have expired; others stay
+  until the store is full: those without an end that can be read (none, one that
+  isn't a whole number, one only in `vc.expirationDate` for VC 1.1, or VC 1.1 in a
+  build without `vc11`), and rejections, which have no credential.
 - **The limit is the graph's**, 2048 deliveries. When it is full, one is deleted
   for a new one, in the vault too: first the oldest of those that can't be presented
   (expired, or rejected by the issuer), else the oldest.
@@ -1320,6 +1324,10 @@ Limits:
 - **With 2048 deliveries that can all be presented, the oldest is lost** for a new one.
 - **A clock ahead by more than the retention past a credential's expiry deletes it
   too early**, for good.
+- **The limit counts deliveries, not bytes.** One can have 2 MB, so a trusted issuer
+  can fill some 4 GB, on disk and in memory, which a restart no longer empties.
+- **Memory of deleted credentials is not given back** until a restart: Oxigraph's
+  in-memory store keeps what is removed from it.
 - Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.
 - As for the issuer, the records follow the `--did-host`, and restoring a backup loses
   the credentials received since.

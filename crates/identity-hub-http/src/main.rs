@@ -171,8 +171,8 @@ struct CommonArgs {
     vault: VaultArgs,
 }
 
-/// Where the identity keys and the issuer's state are kept across restarts.
-/// Without these flags both are new at each start.
+/// Where the identity keys, the issuer's state and the credentials received are
+/// kept across restarts. Without these flags all are lost at each restart.
 #[cfg(feature = "vault-oxnative")]
 #[derive(Debug, Clone, clap::Args)]
 struct VaultArgs {
