@@ -717,7 +717,7 @@ including the first (wrong) fixes tried along the way).
     when each hop passes the same `check_url`
     (`state::redirect_policy`, at most 10 hops); `reqwest`'s default
     policy would follow a `302` from an allow-listed host to any host
-    (2026-11-01 audit, M1).
+    (2026-11-01 audit, M1). The delivery of a credential follows none.
   - **Where the allow-list comes from — a single source of truth.**
     `AppState::new` (`src/state.rs`) builds the one `OutboundPolicy` this
     process ever consults, from exactly: the host part of `config.did_host`
@@ -1203,8 +1203,9 @@ the records. Before, a restart made revoked credentials valid again, left
 earlier ones impossible to revoke, and gave their list indexes to others.
 
 `identity_hub_core::records` has the interface: a `Vault` is a `KeyStore` that
-also gives the `RecordStore` of a DID. Records are read once, at startup;
-the hub then works in memory (`identity-hub-http`'s `persistence.rs`).
+also gives the `RecordStore` of a DID. All records are read once, at startup,
+before anything is served, so starting takes longer the more there are; the hub
+then works in memory (`identity-hub-http`'s `persistence.rs`).
 
 Decisions:
 
@@ -1217,12 +1218,15 @@ Decisions:
   and serving the revocation list, go on.
 - **Fail closed.** A record that can't be read stops the hub at startup, as
   does one in a format this build lacks (VC 1.1 without the `vc11` feature).
+  A full disk doesn't: what a start has to save, that a delivery was
+  interrupted, the next one finds again.
 - **A credential is recorded before it is sent**, with `deliveryConfirmed:
-  false`, so it can be revoked whatever happens next. The record is deleted if
-  the holder certainly doesn't have it: no connection, or a refusal. After a
-  timeout, a lost connection, a `502` or a `504`, or if the hub stops
-  meanwhile, it stays and the process ends `ERRORED`, saying so. (Before, a
-  timeout left a credential that could not be revoked.)
+  false`, so it can be revoked whatever happens next. The record is deleted
+  only if the credential was not sent: no connection. After a timeout, a lost
+  connection or any answer but a 2xx, or if the hub stops meanwhile, it stays
+  and the process ends `ERRORED`, saying so: a holder can store a credential
+  and still answer `403` or `500`. A redirect isn't followed, and counts as such
+  an answer. (Before, all these left a credential that could not be revoked.)
 - **After a restart**, requests awaiting approval still wait, and an approved
   delivery that had sent nothing starts again. The holder's access token
   for the delivery is saved with the process, encrypted, until it ends; it may
@@ -1474,9 +1478,9 @@ What is real:
   `DELIVERED` when the holder's Storage API accepts the `CredentialMessage`,
   `ERRORED` (with `errorDetail`) on any failure. DCP `GET /requests/{id}`
   maps them onto RECEIVED/ISSUED/REJECTED.
-- **Issued credentials and revocation.** Each successfully delivered VC
-  gets a record and a random index in a 131072-bit
-  list, its own for as long as it has a record; the VC carries the matching entry. The one list is served in both
+- **Issued credentials and revocation.** Each VC gets a record, before it is
+  sent, and a random index in a 131072-bit list, its own for as long as it has
+  a record; the VC carries the matching entry. The one list is served in both
   shapes on the public API, as a JWT signed with the issuer key:
   `GET /statuslist/bitstring` (a `BitstringStatusListCredential`, valid 24 h,
   signed again after 12 h) for VC 2.0 and `GET /statuslist/revocation` (a
@@ -1493,13 +1497,17 @@ Bounded like everything else reachable from outside:
   silently drop an operator's work item. The cost of refusal is a **DoS
   lever**: whoever controls 4096 DIDs (cheap - one web server can host any
   number of `did:web` paths) fills the registry, after which every
-  *new* DID gets `503` until an operator deletes records - which the
-  contract has no endpoint for yet, so in practice until restart.
+  *new* DID gets `503`. **Known limit:** holders can't be deleted yet (the
+  contract has no endpoint for it). Without a vault a restart empties the
+  registry; with one it doesn't, so a full registry stays full, and the data
+  about a holder (its DID, name and properties) can't be erased.
   Existing holders are unaffected. A real deployment would need holder
   deletion/expiry of never-approved pending records, or rate limiting in
   the gateway in front of the public API.
 - **Credential Requests: at most 16 distinct ids**
-  (`MAX_REQUEST_CREDENTIALS`, after deduplication), else `400`.
+  (`MAX_REQUEST_CREDENTIALS`, after deduplication), a `holderPid` of 256 bytes
+  (`MAX_HOLDER_PID_BYTES`) and an access token of 16 KiB
+  (`MAX_ACCESS_TOKEN_BYTES`), else `400`: the last two are saved.
 - **Issuance processes.** The request table (`MAX_TRACKED_REQUESTS`)
   evicts only terminal (DELIVERED/ERRORED/REJECTED) records, oldest first.
   SUBMITTED processes wait on an operator and are never evicted by other
@@ -1508,10 +1516,11 @@ Bounded like everything else reachable from outside:
   (`MAX_PENDING_PROCESSES`) - over which a new request is `503`. APPROVED
   processes are in flight and are not evicted either; if the table is ever
   full of non-terminal records, a new request is `503`.
-- **Status list indexes** are freed when a delivery is refused, so a holder
-  whose Storage API always fails cannot exhaust the list, and some time after
-  the credential expired (see "Persistent issuer state"). Once all
-  131072 are taken, deliveries fail `ERRORED`.
+- **Status list indexes** are freed when a credential could not be sent, and
+  some time after it expired (see "Persistent issuer state"). A holder whose
+  Storage API always fails does hold indexes until then, like one that answers
+  `200`: failing gains it nothing. Once all 131072 are taken, deliveries fail
+  `ERRORED`.
 - Definitions at `MAX_CREDENTIAL_DEFINITIONS` (256), query pages at 500,
   filters at 16 criteria.
 
@@ -1527,10 +1536,9 @@ Simplified or not implemented:
   only status change, and it is permanent.
 - **Definitions are partly evaluated** - see the catalog entry in "What's
   simplified or stubbed".
-- **A refused credential's index is given again.** If a holder's
-  Storage API answered non-2xx but kept the VC anyway, that VC's index may
-  later go to another credential; revoking that one would also make the
-  kept copy read as revoked, which fails safe.
+- **An index is given again** only after its credential could not be sent, or
+  after its record was deleted, some time after it expired. So no two valid
+  credentials share one, whatever a holder answered.
 - **OID4VCI issuance skips holder approval, by design.** The operator's
   pre-authorized offer is the approval for that redemption (decided
   2026-10-17). Since the 2026-10-16 audit (E1) the credential still carries
@@ -1543,13 +1551,17 @@ Simplified or not implemented:
   request (DCP step 7). Those tokens are short-lived (typically 5 minutes),
   and an operator may approve hours later, so a holder that checks the
   forwarded token will refuse the delivery and the process ends `ERRORED`
-  (its status-list index is released). The holder then has to send a new
+  (the credential keeps its record: the hub can't tell a refusal from a
+  failure after storing it). The holder then has to send a new
   Credential Request, which, now that it is approved, is delivered at once.
   Approval does not, and cannot, refresh the holder's token.
 - **Rejecting a holder** moves its SUBMITTED processes to `REJECTED`, and
   also any APPROVED process whose delivery task has not started yet
-  (queued on the delivery semaphore); a delivery already in progress is
-  allowed to finish, and its credential can be revoked afterwards.
+  (queued on the delivery semaphore). A delivery that has started checks the
+  holder again as it records the credential, just before sending it: if the
+  holder was rejected by then, also before a restart, nothing is sent and the
+  process ends `ERRORED`. A rejection after that finds the credential on
+  record, to be revoked. OID4VCI checks and records in one step too.
 
 ## What's out of scope for this bootstrap
 

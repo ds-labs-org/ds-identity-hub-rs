@@ -145,6 +145,8 @@ impl RequestTable {
     /// delivered when the hub stopped: the holder may have it, so the process
     /// ends there and the credential keeps its record. Without a credential,
     /// nothing was sent yet, and the delivery can start (`crate::start_issuer`).
+    /// If that end can't be saved (a full disk), the hub starts all the same:
+    /// the next start comes to it again.
     pub fn load(
         capacity: usize,
         issued: &IssuedCredentials,
@@ -172,7 +174,8 @@ impl RequestTable {
             }
             table.push(process);
         }
-        records.save(changes)?;
+        // A failure is already logged.
+        let _ = records.save(changes);
         Ok(table)
     }
 
@@ -261,6 +264,9 @@ impl RequestTable {
 
     /// Forgets `ids`, already deleted from the saved state.
     pub fn remove(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             self.records.remove(id);
         }
@@ -320,6 +326,9 @@ pub struct AppState {
     /// vault).
     pub records: Records,
     pub http: reqwest::Client,
+    /// [`Self::http`], but a redirect is the answer: for the delivery of a
+    /// credential, which goes to one endpoint, once.
+    pub http_no_redirects: reqwest::Client,
     /// Deny-by-default allow-list every outbound request this process makes
     /// to a destination not entirely of its own choosing must be checked
     /// against before the network call happens - see `crate::outbound`'s
@@ -408,39 +417,8 @@ impl AppState {
                 .flatten()
             }));
         let outbound = OutboundPolicy::new(outbound_hosts);
-        // `host.docker.internal` always resolves to loopback for this
-        // `host.docker.internal` always resolves to loopback for this
-        // process's own outbound requests - it never means anything else
-        // outside a container. This is what lets this process, when run
-        // natively alongside a Dockerized `dcp-tck-runtime` container (see
-        // `tests/dcp_tck.rs`), resolve `did:web:host.docker.internal%3A<port>:...`
-        // identities the TCK hosts and self-references (e.g. its own
-        // `issuer`/`verifier` DIDs) via the exact same docker-published port
-        // the container itself reaches back through - see
-        // `tests/dcp_tck.rs`'s module doc comment for the full networking
-        // picture (this "hairpin" round trip is why a single, fixed
-        // published port works for both directions rather than needing
-        // `host.docker.internal` to be independently resolvable on the bare
-        // host). `reqwest::ClientBuilder::resolve` overrides only the IP;
-        // the port from the request URL is used unchanged.
-        let mut http = reqwest::Client::builder()
-            .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
-            .timeout(OUTBOUND_REQUEST_TIMEOUT)
-            .resolve(
-                HOST_DOCKER_INTERNAL,
-                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            )
-            .redirect(redirect_policy(outbound.clone()));
-        // Operator-supplied trust anchors (`--extra-root-cert`), added to -
-        // never replacing - the built-in web roots.
-        for pem in &config.extra_root_certs {
-            let certificate = reqwest::Certificate::from_pem(pem)
-                .expect("--extra-root-cert is a PEM certificate");
-            http = http.add_root_certificate(certificate);
-        }
-        let http = http
-            .build()
-            .expect("reqwest client with a static host.docker.internal override builds");
+        let http = http_client(&config, redirect_policy(outbound.clone()));
+        let http_no_redirects = http_client(&config, reqwest::redirect::Policy::none());
 
         #[cfg(feature = "trusted-issuers-registry")]
         let registry_trust = config
@@ -467,6 +445,7 @@ impl AppState {
             issued: Mutex::new(issued),
             records,
             http,
+            http_no_redirects,
             outbound,
             #[cfg(feature = "trusted-issuers-registry")]
             registry_trust,
@@ -516,6 +495,41 @@ impl AppState {
     pub fn base_url(&self) -> String {
         self.config.base_url()
     }
+}
+
+/// A client for outbound requests, which follows redirects as `redirects` says.
+fn http_client(config: &Config, redirects: reqwest::redirect::Policy) -> reqwest::Client {
+    // `host.docker.internal` always resolves to loopback for this
+    // process's own outbound requests - it never means anything else
+    // outside a container. This is what lets this process, when run
+    // natively alongside a Dockerized `dcp-tck-runtime` container (see
+    // `tests/dcp_tck.rs`), resolve `did:web:host.docker.internal%3A<port>:...`
+    // identities the TCK hosts and self-references (e.g. its own
+    // `issuer`/`verifier` DIDs) via the exact same docker-published port
+    // the container itself reaches back through - see
+    // `tests/dcp_tck.rs`'s module doc comment for the full networking
+    // picture (this "hairpin" round trip is why a single, fixed
+    // published port works for both directions rather than needing
+    // `host.docker.internal` to be independently resolvable on the bare
+    // host). `reqwest::ClientBuilder::resolve` overrides only the IP;
+    // the port from the request URL is used unchanged.
+    let mut http = reqwest::Client::builder()
+        .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
+        .timeout(OUTBOUND_REQUEST_TIMEOUT)
+        .resolve(
+            HOST_DOCKER_INTERNAL,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .redirect(redirects);
+    // Operator-supplied trust anchors (`--extra-root-cert`), added to -
+    // never replacing - the built-in web roots.
+    for pem in &config.extra_root_certs {
+        let certificate =
+            reqwest::Certificate::from_pem(pem).expect("--extra-root-cert is a PEM certificate");
+        http = http.add_root_certificate(certificate);
+    }
+    http.build()
+        .expect("reqwest client with a static host.docker.internal override builds")
 }
 
 /// How many redirects one outbound request may follow, the same ceiling

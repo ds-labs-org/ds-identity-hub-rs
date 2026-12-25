@@ -30,9 +30,10 @@ use crate::config::{HolderApproval, Mode};
 #[cfg(feature = "vc11")]
 use crate::issuer::STATUS_LIST_CONTEXT;
 use crate::issuer::{
-    CredentialDefinition, CredentialRecordStatus, Holder, HolderStatus, IssuanceProcess,
-    IssuedCredential, IssuerError, MAX_PENDING_PROCESSES, MAX_PENDING_PROCESSES_PER_HOLDER,
-    MAX_REQUEST_CREDENTIALS, ProcessState, status_list_path,
+    CredentialDefinition, CredentialRecordStatus, Holder, HolderRegistry, HolderStatus,
+    IssuanceProcess, IssuedCredential, IssuerError, MAX_ACCESS_TOKEN_BYTES, MAX_HOLDER_PID_BYTES,
+    MAX_PENDING_PROCESSES, MAX_PENDING_PROCESSES_PER_HOLDER, MAX_REQUEST_CREDENTIALS, ProcessState,
+    status_list_path,
 };
 use crate::persistence::Changes;
 use crate::registry_trust::{check_issuer, registry_configured};
@@ -655,6 +656,17 @@ async fn credential_request(
         .get("token")
         .and_then(Value::as_str)
         .map(|s| s.to_string());
+    // Both are saved with the process.
+    let too_long = |what: &str, max: usize| {
+        let why = format!("{what} must be at most {max} bytes");
+        (StatusCode::BAD_REQUEST, why).into_response()
+    };
+    if message.holder_pid.len() > MAX_HOLDER_PID_BYTES {
+        return too_long("holderPid", MAX_HOLDER_PID_BYTES);
+    }
+    if delivery_bearer.as_ref().map_or(0, String::len) > MAX_ACCESS_TOKEN_BYTES {
+        return too_long("the token claim", MAX_ACCESS_TOKEN_BYTES);
+    }
 
     // Deduplicated, first occurrence first: asking twice for the same
     // definition in one request yields one credential, not two.
@@ -830,9 +842,9 @@ struct DeliveryJob {
 
 /// Why a delivery is not known to have succeeded.
 enum DeliveryError {
-    /// The holder does not have the credentials.
+    /// The credentials were not sent.
     Failed(String),
-    /// The holder may have them.
+    /// They may have been: the holder may have them, whatever it answered.
     Unconfirmed(String),
 }
 
@@ -848,6 +860,16 @@ impl From<&str> for DeliveryError {
     }
 }
 
+/// The holder to deliver to, unless it was rejected since its request was
+/// approved.
+fn approved_holder<'a>(holders: &'a HolderRegistry, id: &str) -> Result<&'a Holder, &'static str> {
+    match holders.get(id) {
+        Some(holder) if holder.status == HolderStatus::Approved => Ok(holder),
+        Some(_) => Err("the holder is no longer approved"),
+        None => Err("the holder's record no longer exists"),
+    }
+}
+
 /// The asynchronous half of the Credential Request API: resolves the
 /// holder's own `did:web` document to find its `CredentialService`
 /// endpoint, mints a self-issued token addressed to it, signs one real VC
@@ -856,7 +878,7 @@ impl From<&str> for DeliveryError {
 /// Flow. Each VC gets an issued-credential entry before it is sent, so that
 /// it can be revoked whatever happens next. Success confirms them and moves the
 /// process to `DELIVERED`; any failure moves it to `ERRORED` with the reason
-/// in `errorDetail`, and deletes them unless the holder may have the VCs.
+/// in `errorDetail`, and deletes them if the VCs were not sent.
 async fn deliver_issued_credential(state: Arc<AppState>, process_id: String) {
     // Caps how many delivery tasks are doing outbound network I/O at once
     // (`AppState::delivery_semaphore`, `state::MAX_IN_FLIGHT_DELIVERIES`) -
@@ -872,8 +894,8 @@ async fn deliver_issued_credential(state: Arc<AppState>, process_id: String) {
         .expect("delivery_semaphore is never closed");
 
     // Claim the process: only one still APPROVED (not rejected while it
-    // queued on the semaphore) is delivered, and once claimed a rejection
-    // no longer touches it.
+    // queued on the semaphore) is delivered. Once claimed a rejection no
+    // longer touches it: the delivery itself checks the holder's status.
     let process = {
         let mut requests = state.requests.lock().expect("requests lock poisoned");
         match requests.get_mut(&process_id) {
@@ -981,9 +1003,7 @@ async fn try_deliver_issued_credential(
     // all it asked for or nothing.
     let subjects: Vec<Map<String, Value>> = {
         let holders = state.holders.lock().expect("holders lock poisoned");
-        let holder = holders
-            .get(&job.holder_id)
-            .ok_or("the holder's record no longer exists")?;
+        let holder = approved_holder(&holders, &job.holder_id)?;
         job.definitions
             .iter()
             .map(|definition| {
@@ -1013,8 +1033,12 @@ async fn try_deliver_issued_credential(
         .map_err(|e| e.to_string())?;
 
     // Signed and recorded in one step. The index of a credential that can't be
-    // recorded is freed: nobody has seen it.
+    // recorded is freed: nobody has seen it. The holders stay locked (lock
+    // order: holders -> issued) so that a rejection comes either before, and
+    // nothing is sent, or after, and finds the credentials to revoke.
     let containers = {
+        let holders = state.holders.lock().expect("holders lock poisoned");
+        approved_holder(&holders, &job.holder_id)?;
         let mut issued = state.issued.lock().expect("issued lock poisoned");
         let mut containers = Vec::with_capacity(job.definitions.len());
         let mut records: Vec<IssuedCredential> = Vec::with_capacity(job.definitions.len());
@@ -1098,31 +1122,29 @@ async fn try_deliver_issued_credential(
     );
 
     let response = state
-        .http
+        .http_no_redirects
         .post(format!("{endpoint}/credentials"))
         .bearer_auth(si_token)
         .json(&message)
         .send()
         .await
         .map_err(|e| {
-            // Never sent, or answered with a redirect. Otherwise the request
-            // may have arrived.
-            if e.is_connect() || e.is_builder() || e.is_redirect() {
+            // Never sent. Otherwise the request may have arrived.
+            if e.is_connect() || e.is_builder() {
                 DeliveryError::Failed(e.to_string())
             } else {
                 DeliveryError::Unconfirmed(e.to_string())
             }
         })?;
     let status = response.status();
-    let why = || format!("Storage API returned HTTP {status}");
-    match status {
-        _ if status.is_success() => Ok(()),
-        // From a proxy, which doesn't know what the Storage API did.
-        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
-            Err(DeliveryError::Unconfirmed(why()))
-        }
-        _ => Err(DeliveryError::Failed(why())),
+    if status.is_success() {
+        return Ok(());
     }
+    // Even a refusal: it can come from a proxy, or after the credentials were
+    // stored.
+    Err(DeliveryError::Unconfirmed(format!(
+        "Storage API returned HTTP {status}"
+    )))
 }
 
 /// A freshly signed credential and the facts its record needs.

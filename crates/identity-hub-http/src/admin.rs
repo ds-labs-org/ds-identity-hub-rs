@@ -471,8 +471,8 @@ async fn query_holders(State(state): State<Arc<AppState>>, body: Bytes) -> Respo
 /// Credential Request arriving concurrently is either seen here or sees the
 /// new status. A rejection also stops APPROVED processes whose delivery task
 /// has not claimed them yet (still queued on the delivery semaphore); one
-/// already delivering finishes. Returns the holder and the ids of the
-/// moved processes.
+/// that has checks the holder's status itself before it sends. Returns the
+/// holder and the ids of the moved processes.
 fn decide_holder(
     state: &AppState,
     holder_id: &str,

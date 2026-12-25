@@ -60,6 +60,12 @@ pub const MAX_HOLDERS: usize = 4096;
 /// (after deduplication); more is `400`. Each id costs one signature and
 /// one status-list index per delivery attempt.
 pub const MAX_REQUEST_CREDENTIALS: usize = 16;
+/// Longest `holderPid` of a Credential Request, which is saved with its
+/// process. The holder picks it: a UUID, or a URI.
+pub const MAX_HOLDER_PID_BYTES: usize = 256;
+/// Longest access token (the `token` claim) of a Credential Request, saved
+/// until the delivery is over. Far more than a JWT with a few claims needs.
+pub const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
 /// At most this many SUBMITTED (awaiting approval) processes per holder; a
 /// further request from that holder is `503` until the operator decides.
 pub const MAX_PENDING_PROCESSES_PER_HOLDER: usize = 8;
@@ -692,11 +698,9 @@ pub struct IssuedCredential {
 /// An index is picked at random among the free ones, as both specifications
 /// recommend: in sequence, an index would say how many credentials were issued
 /// before it, and which were issued together. It is taken for as long as the
-/// credential has a record: until its delivery is refused, or some time after
-/// it expired. Then its bit is cleared and it can be picked again. (If a
-/// Storage API refused a VC but kept it anyway, that VC may later share its
-/// index with a new credential; revoking the new one would then also make the
-/// unofficial copy read as revoked - fail-safe.)
+/// credential has a record: until some time after it expired, or until its
+/// delivery fails before anything was sent. Then its bit is cleared and it can
+/// be picked again.
 pub struct StatusList {
     bits: Vec<u8>,
     /// One bit per index that a credential has.
@@ -839,6 +843,9 @@ impl IssuedCredentials {
     /// Forgets `ids`, already deleted from the saved state, and frees their
     /// indexes.
     pub fn remove(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
         for id in ids {
             if let Some(record) = self.records.remove(id) {
                 self.status_list.release(record.status_list_index);

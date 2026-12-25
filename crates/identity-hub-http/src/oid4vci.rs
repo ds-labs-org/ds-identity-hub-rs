@@ -749,8 +749,11 @@ fn record_and_mint(
     holder_did: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     let now = now_secs();
+    // Locked until the credential is recorded (lock order: holders -> requests
+    // -> issued, see `crate::issuer`), so that a rejection comes either before,
+    // or after and finds the credential to revoke.
+    let mut holders = state.holders.lock().expect("holders lock poisoned");
     let (holder_id, subject) = {
-        let mut holders = state.holders.lock().expect("holders lock poisoned");
         let holder = match holders.by_did(holder_did) {
             Some(holder) if holder.status == HolderStatus::Rejected => {
                 return Err((
@@ -793,7 +796,6 @@ fn record_and_mint(
             })?;
         (holder.holder_id, subject)
     };
-    // Lock order: requests -> issued (see `crate::issuer`).
     let mut requests = state.requests.lock().expect("requests lock poisoned");
     let mut issued = state.issued.lock().expect("issued lock poisoned");
     let process = IssuanceProcess {

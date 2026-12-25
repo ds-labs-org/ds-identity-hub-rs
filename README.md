@@ -130,7 +130,9 @@ identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
 
 (or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
 per running hub. Back up the vault and the key file separately: together they
-give the private keys, and without the key file the identities are lost.
+give the private keys, and without the key file the identities are lost. All
+records are read before the hub serves anything, so starting takes longer the
+more there are.
 
 **Restoring a backup undoes the revocations made since**: revoke those
 credentials again. If a change can't be saved (a full disk), the hub answers
@@ -193,8 +195,10 @@ Request from a DID with no holder record does: `auto` creates the holder
 `approved` and delivers immediately (the DCP TCK flow, unchanged); `manual`
 creates it `pending` and the issuance process waits as `SUBMITTED` until an
 operator approves or rejects the holder. A rejected holder's requests are
-refused `403`; once 4096 holders exist, an unknown DID gets `503`. A
-request may name at most 16 distinct credential ids (`400` otherwise), and
+refused `403`; once 4096 holders exist, an unknown DID gets `503`. Holders
+can't be deleted yet, nor can their data: with a vault, not by a restart either.
+A request may name at most 16 distinct credential ids, with a `holderPid` of at
+most 256 bytes and an access token of at most 16 KiB (`400` otherwise), and
 at most 8 requests per holder (1024 in total) may wait for approval at
 once (`503` otherwise).
 `GET /requests/{id}` maps SUBMITTED/APPROVED to `RECEIVED`, DELIVERED to
@@ -211,8 +215,10 @@ most significant bit first, and is served in the shape of each data model:
 
 Bits are given at random. A record is made before its credential is sent; its
 `deliveryConfirmed` is `false` while the hub doesn't know that the holder has
-it, for example after a timeout. It can be revoked like any other. Records are
-deleted 30 days after their credential expires
+it: after a timeout, or any answer but a 2xx. It can be revoked like any other.
+Over OID4VCI `deliveryConfirmed` is always `true`, since the credential is the
+answer to the holder's own request. A credential that could not be sent leaves
+no record. Records are deleted 30 days after their credential expires
 (`--credential-retention-days`), which frees their bit.
 
 All of this state is lost on restart, unless the hub has a vault (see
