@@ -9,7 +9,7 @@ use identity_hub_http::config::{
     HolderApproval, Mode, SECS_PER_DAY,
 };
 use identity_hub_http::issuer_config::IssuerConfig;
-use identity_hub_http::{Config, build_admin, build_with_vault, start_issuer};
+use identity_hub_http::{Config, build_admin, build_with_vault, start_tasks};
 
 /// ds-identity-hub-rs: a from-scratch Rust DCP Identity Hub bootstrap. Boots
 /// as either a Credential Service (Verifiable Presentation Protocol +
@@ -155,9 +155,10 @@ struct CommonArgs {
     /// MembershipCredential.
     #[arg(long, env = "IDENTITY_HUB_ISSUER_CONFIG")]
     issuer_config: Option<std::path::PathBuf>,
-    /// How many days after a credential expires to delete its record, which
-    /// frees its place in the revocation list (issuer-service only). At least
-    /// 1: a verifier may have a late clock, or a list cached for a day.
+    /// How many days after a credential expires to delete it
+    /// (credential-service), or its record, which frees its place in the
+    /// revocation list (issuer-service). At least 1: a verifier may have a late
+    /// clock, or a list cached for a day.
     #[arg(
         long,
         env = "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS",
@@ -396,7 +397,7 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    start_issuer(&state);
+    start_tasks(&state);
     let public = async { axum::serve(listener, router).await };
     let result = match admin {
         Some(admin) => tokio::select! {

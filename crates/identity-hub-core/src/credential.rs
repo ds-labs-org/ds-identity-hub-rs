@@ -181,6 +181,18 @@ impl<'a> JwtCredential<'a> {
         named.into_iter().find(|s| *s != did)
     }
 
+    /// When it expires: `exp` or, in VC 2.0, `validUntil`, the first of them.
+    /// `None` if it has no end that can be read.
+    pub fn ends_at(&self) -> Option<u64> {
+        let exp = self.payload.get("exp").and_then(Value::as_u64);
+        let until = match self.format {
+            #[cfg(feature = "vc11")]
+            CredentialFormat::Vc11Jwt => None,
+            CredentialFormat::Vc20Jose => date(self.vc, "validUntil").ok().flatten(),
+        };
+        exp.into_iter().chain(until).min()
+    }
+
     /// Whether `now` is inside the validity period: the JWT's `nbf`..`exp`
     /// and, in VC 2.0, `validFrom`..`validUntil`, each bound only when
     /// present. A start may be `skew` seconds ahead. A malformed date fails.

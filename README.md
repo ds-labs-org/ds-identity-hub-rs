@@ -119,7 +119,8 @@ is trusted; a failed refresh keeps the cached snapshot until it expires.
 
 By default a restart loses the hub's keys, the issuer's holders, credential records
 and revocation list, and the credentials a Credential Service received. A vault,
-an encrypted directory, keeps them:
+an encrypted directory, keeps them. Received credentials are deleted 7 days after
+they expire (`--credential-retention-days`).
 
 ```sh
 cargo build --release -p identity-hub-http

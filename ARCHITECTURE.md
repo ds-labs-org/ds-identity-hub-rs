@@ -1308,14 +1308,18 @@ path can store a credential without saving it.
   a new one is needed. Every later change is refused until a restart.
 - **A record that can't be read stops the hub at startup**, rather than
   leave a credential out.
-- **The limit is the graph's**, 2048 deliveries: the oldest is deleted for a new one,
-  in the vault too.
+- **Expired ones are deleted**, 7 days after (`--credential-retention-days`, as for
+  the issuer's records), at startup and every hour. A delivery goes when all its
+  credentials have expired; one without an end that can be read stays.
+- **The limit is the graph's**, 2048 deliveries. When it is full, one is deleted
+  for a new one, in the vault too: first the oldest of those that can't be presented
+  (expired, or rejected by the issuer), else the oldest.
 
 Limits:
 
-- **The oldest delivery is deleted even if its credentials are still valid**, and
-  expired ones are only deleted that way. Restarts no longer empty the store, so
-  a wallet that renews short-lived credentials for long enough can lose a long-lived one.
+- **With 2048 deliveries that can all be presented, the oldest is lost** for a new one.
+- **A clock ahead by more than the retention past a credential's expiry deletes it
+  too early**, for good.
 - Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.
 - As for the issuer, the records follow the `--did-host`, and restoring a backup loses
   the credentials received since.

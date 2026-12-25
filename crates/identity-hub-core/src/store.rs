@@ -14,15 +14,16 @@
 //! back in the graph at startup: see `../../ARCHITECTURE.md`, "Persistent
 //! received credentials".
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use dcp_core::{decode_jws_unverified, now_secs};
 use identity_hub_graph::{
     CredentialEntry, CredentialGraph, MAX_CREDENTIAL_BATCHES, NewCredentialBatch,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::credential::JwtCredential;
 use crate::messages::CredentialContainer;
 use crate::records::{Change, NoRecords, RecordStore, StoreError, Table};
 
@@ -65,9 +66,58 @@ fn from_graph_entry(entry: CredentialEntry) -> CredentialContainer {
 /// implemented".
 pub struct CredentialStore {
     graph: Arc<CredentialGraph>,
-    /// The ids of the saved batches, oldest first. Held while one is saved.
-    saved: Mutex<VecDeque<String>>,
+    /// The saved batches, oldest first. Held while they change.
+    saved: Mutex<Vec<Saved>>,
     records: Box<dyn RecordStore>,
+}
+
+/// What decides when a saved batch is deleted.
+struct Saved {
+    id: String,
+    /// Whether it has credentials, accepted by their issuer.
+    issued: bool,
+    /// When the last of its credentials expires, if they all do.
+    ends_at: Option<u64>,
+}
+
+impl Saved {
+    fn new(id: String, batch: &StoredCredentialBatch) -> Self {
+        let ends = batch.credentials.iter().map(ends_at);
+        Self {
+            id,
+            issued: batch.status == "ISSUED" && !batch.credentials.is_empty(),
+            ends_at: ends
+                .collect::<Option<Vec<_>>>()
+                .and_then(|e| e.into_iter().max()),
+        }
+    }
+
+    fn can_be_presented(&self, now: u64) -> bool {
+        self.issued && self.ends_at.is_none_or(|end| now < end)
+    }
+}
+
+fn ends_at(container: &CredentialContainer) -> Option<u64> {
+    let (_, _, payload) = decode_jws_unverified(container.payload.as_str()?).ok()?;
+    JwtCredential::read(&payload).ok()?.ends_at()
+}
+
+/// The ids of what to delete from `saved` for it to hold `capacity` batches:
+/// first those that can't be presented any more, then the oldest.
+fn excess(saved: &[Saved], capacity: usize) -> Vec<String> {
+    let now = now_secs();
+    let (useful, useless): (Vec<_>, Vec<_>) = saved.iter().partition(|s| s.can_be_presented(now));
+    let all = useless.into_iter().chain(useful);
+    all.take(saved.len().saturating_sub(capacity))
+        .map(|s| s.id.clone())
+        .collect()
+}
+
+fn deletions(ids: &[String]) -> impl Iterator<Item = Change> {
+    ids.iter().map(|id| Change::Delete {
+        table: Table::Received,
+        id: id.clone(),
+    })
 }
 
 impl Default for CredentialStore {
@@ -89,22 +139,63 @@ impl CredentialStore {
             saved: Mutex::default(),
             records,
         };
+        let mut batches = Vec::new();
+        let mut saved = store.lock_saved();
         for (id, record) in store.records.load(Table::Received)? {
             let batch = serde_json::from_slice(&record)
                 .map_err(|e| StoreError(format!("{:?} '{id}': {e}", Table::Received)))?;
-            store.add(&id, batch);
-            store.lock_saved().push_back(id);
+            saved.push(Saved::new(id, &batch));
+            batches.push(batch);
         }
+        // More than the graph holds, if an earlier version held more.
+        let excess = excess(&saved, MAX_CREDENTIAL_BATCHES);
+        if !excess.is_empty() {
+            // If this fails, the next start comes to it again.
+            let _ = store
+                .records
+                .commit(&deletions(&excess).collect::<Vec<_>>());
+        }
+        for (saved, batch) in saved.iter().zip(batches) {
+            if !excess.contains(&saved.id) {
+                store.add(&saved.id, batch);
+            }
+        }
+        saved.retain(|s| !excess.contains(&s.id));
+        drop(saved);
         Ok(store)
     }
 
-    fn lock_saved(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+    fn lock_saved(&self) -> MutexGuard<'_, Vec<Saved>> {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Deletes the batches whose credentials all expired before `before`.
+    /// Returns how many.
+    pub fn purge_expired(&self, before: u64) -> Result<usize, StoreError> {
+        let mut saved = self.lock_saved();
+        let expired = saved
+            .iter()
+            .filter(|s| s.ends_at.is_some_and(|e| e < before));
+        let expired: Vec<String> = expired.map(|s| s.id.clone()).collect();
+        if !expired.is_empty() {
+            self.records
+                .commit(&deletions(&expired).collect::<Vec<_>>())?;
+            self.forget(&mut saved, &expired);
+        }
+        Ok(expired.len())
+    }
+
+    /// Removes `ids`, already deleted from the records.
+    fn forget(&self, saved: &mut Vec<Saved>, ids: &[String]) {
+        saved.retain(|s| !ids.contains(&s.id));
+        self.graph
+            .remove_batches(ids)
+            .expect("credential batch removal from RDF store");
+    }
+
     /// Keeps `batch`: it is durable once this returns, if the hub has a vault.
-    /// Not kept if it can't be saved. Beyond [`MAX_CREDENTIAL_BATCHES`], the
-    /// oldest is deleted, as in the graph.
+    /// Not kept if it can't be saved. When [`MAX_CREDENTIAL_BATCHES`] are
+    /// there, one is deleted for it (see [`excess`]).
     pub fn store(&self, batch: StoredCredentialBatch) -> Result<(), StoreError> {
         let id = Uuid::new_v4().to_string();
         let mut changes = vec![Change::Put {
@@ -113,15 +204,13 @@ impl CredentialStore {
             record: serde_json::to_vec(&batch).expect("a batch always serializes"),
         }];
         let mut saved = self.lock_saved();
-        let excess = (saved.len() + 1).saturating_sub(MAX_CREDENTIAL_BATCHES);
-        changes.extend(saved.iter().take(excess).map(|id| Change::Delete {
-            table: Table::Received,
-            id: id.clone(),
-        }));
+        let excess = excess(&saved, MAX_CREDENTIAL_BATCHES - 1);
+        changes.extend(deletions(&excess));
         self.records.commit(&changes)?;
-        saved.drain(..excess);
+        // First, so that the graph never has to choose which to evict.
+        self.forget(&mut saved, &excess);
+        saved.push(Saved::new(id.clone(), &batch));
         self.add(&id, batch);
-        saved.push_back(id);
         Ok(())
     }
 

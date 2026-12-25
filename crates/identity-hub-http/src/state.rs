@@ -144,7 +144,7 @@ impl RequestTable {
     /// The saved processes. An APPROVED one with a credential was being
     /// delivered when the hub stopped: the holder may have it, so the process
     /// ends there and the credential keeps its record. Without a credential,
-    /// nothing was sent yet, and the delivery can start (`crate::start_issuer`).
+    /// nothing was sent yet, and the delivery can start (`crate::start_tasks`).
     /// If that end can't be saved (a full disk), the hub starts all the same:
     /// the next start comes to it again.
     pub fn load(
@@ -461,12 +461,16 @@ impl AppState {
         self.config.mode
     }
 
-    /// Deletes the records of the credentials that expired at least
-    /// `Config::credential_retention_secs` before `now`, whose status-list
-    /// indexes become free, and the processes that ended as long ago and have
-    /// no credential left. Returns how many credentials.
+    /// Deletes what expired at least `Config::credential_retention_secs` before
+    /// `now`. In Credential Service mode, the credentials received; returns how
+    /// many deliveries. In Issuer Service mode, the records of the credentials,
+    /// whose status-list indexes become free, and the processes that ended as
+    /// long ago and have no credential left; returns how many credentials.
     pub fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
         let before = now.saturating_sub(self.config.credential_retention_secs);
+        if self.mode() == Mode::CredentialService {
+            return self.store.purge_expired(before);
+        }
         let mut requests = self.requests.lock().expect("requests lock poisoned");
         let mut issued = self.issued.lock().expect("issued lock poisoned");
         let (old, kept): (Vec<_>, Vec<_>) = issued.all().partition(|c| c.expires_at < before);

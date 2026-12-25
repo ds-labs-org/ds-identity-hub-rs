@@ -214,6 +214,23 @@ async fn credentials_received_over_dcp_are_presented_after_restarts() {
     assert_eq!(wallet.presented().await, ["urn:a", "urn:b"]);
 }
 
+#[tokio::test]
+async fn a_received_credential_is_deleted_long_after_it_expired() {
+    let dir = vault_dir();
+    let host = Host::spawn().await;
+    let issuer = spawn_issuer().await;
+    let wallet = host.boot(dir.path(), issuer.own_did());
+    assert_eq!(wallet.receive(&issuer, "urn:a").await, StatusCode::OK);
+    // It is valid for 5 minutes, and deleted 7 days after.
+    let days = |days: u64| now_secs() + days * 24 * 3600;
+    assert_eq!(wallet.state.purge_expired(days(7)), Ok(0));
+    assert_eq!(wallet.presented().await, ["urn:a"]);
+    assert_eq!(wallet.state.purge_expired(days(8)), Ok(1));
+    drop(wallet);
+    let wallet = host.boot(dir.path(), issuer.own_did());
+    assert!(wallet.state.store.all().is_empty());
+}
+
 #[cfg(feature = "oid4vci")]
 #[tokio::test]
 async fn a_credential_received_over_oid4vci_is_presented_after_a_restart() {

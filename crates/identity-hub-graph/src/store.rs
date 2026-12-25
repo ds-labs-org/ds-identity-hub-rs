@@ -33,7 +33,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxigraph::model::{BlankNode, GraphName, Literal, NamedNode, Quad, Term};
+use oxigraph::model::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNodeRef, Quad, Term};
 use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
 use oxigraph::store::Store;
 use uuid::Uuid;
@@ -341,6 +341,43 @@ impl CredentialGraph {
             &ds("hasCredential"),
             MAX_CREDENTIAL_BATCHES,
         )
+    }
+
+    /// Removes the batches `ids`, with their credentials.
+    pub fn remove_batches(&self, ids: &[String]) -> Result<(), CredentialGraphError> {
+        let (batch_id, has_credential) = (
+            NamedNode::new(ds("batchId"))?,
+            NamedNode::new(ds("hasCredential"))?,
+        );
+        for id in ids {
+            let id = Literal::new_simple_literal(id);
+            let batches = self.store.quads_for_pattern(
+                None,
+                Some((&batch_id).into()),
+                Some((&id).into()),
+                None,
+            );
+            let mut quads = Vec::new();
+            for batch in batches.collect::<Result<Vec<_>, _>>()? {
+                quads.extend(self.quads_of(batch.subject.as_ref())?);
+            }
+            for quad in quads {
+                if quad.predicate == has_credential
+                    && let Term::BlankNode(credential) = &quad.object
+                {
+                    for quad in self.quads_of(credential.into())? {
+                        self.store.remove(&quad)?;
+                    }
+                }
+                self.store.remove(&quad)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn quads_of(&self, node: NamedOrBlankNodeRef<'_>) -> Result<Vec<Quad>, CredentialGraphError> {
+        let quads = self.store.quads_for_pattern(Some(node), None, None, None);
+        Ok(quads.collect::<Result<_, _>>()?)
     }
 
     /// All accepted batches, in insertion order - the SPARQL-backed
@@ -785,5 +822,26 @@ mod tests {
             found[0].payload["type"],
             serde_json::json!(["VerifiableCredential"])
         );
+    }
+
+    #[test]
+    fn removing_a_batch_leaves_nothing_of_it() {
+        let graph = CredentialGraph::open_in_memory().unwrap();
+        let batch = |issuer_pid: &str| NewCredentialBatch {
+            issuer_pid: issuer_pid.to_string(),
+            holder_pid: Some("holder".to_string()),
+            status: "ISSUED".to_string(),
+            rejection_reason: Some("none".to_string()),
+            credentials: vec![entry("A"), entry("B")],
+        };
+        let first = graph.add_batch(batch("1")).unwrap();
+        let quads = graph.store.len().unwrap();
+        let second = graph.add_batch(batch("2")).unwrap();
+
+        graph.remove_batches(&[second, "unknown".into()]).unwrap();
+        assert_eq!(graph.store.len().unwrap(), quads);
+        assert_eq!(graph.batches().unwrap()[0].id, first);
+        graph.remove_batches(&[first]).unwrap();
+        assert!(graph.store.is_empty().unwrap());
     }
 }

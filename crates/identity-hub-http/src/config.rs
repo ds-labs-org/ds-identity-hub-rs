@@ -194,7 +194,7 @@ pub struct Config {
     pub holder_approval: HolderApproval,
     /// The credentials the Issuer Service issues (`--issuer-config`).
     pub issuer: IssuerConfig,
-    /// How long after a credential expires its record is deleted
+    /// How long after a credential expires it, or its record, is deleted
     /// (`--credential-retention-days`).
     pub credential_retention_secs: u64,
 }
