@@ -68,7 +68,7 @@ pub enum CredentialGraphError {
 /// value: generous enough that no real traffic (including a full
 /// `dcp-tck-runtime` run, which produces a handful of batches) ever reaches
 /// it, while still a fixed ceiling a remote caller cannot push past.
-/// `identity_hub_core::store::InMemoryCredentialStore` (the Storage API's
+/// `identity_hub_core::store::CredentialStore` (the Storage API's
 /// backing store) inherits this cap rather than growing a second one of its
 /// own, since it reads and writes through this same graph.
 pub const MAX_CREDENTIAL_BATCHES: usize = 2048;
@@ -79,6 +79,7 @@ pub const MAX_CREDENTIAL_BATCHES: usize = 2048;
 pub const MAX_ACCEPTED_OFFERS: usize = 2048;
 
 /// The credential graph: an embedded, in-process Oxigraph store. In-memory
+/// (`identity_hub_core::store::CredentialStore` saves the batches elsewhere)
 /// and process-lifetime only, by the same deliberate MVP call
 /// `ds-sql-dps-rs/config-graph`'s own `open_in_memory` doc comment makes -
 /// see `../../../ARCHITECTURE.md`, "No durable storage" for why that call
@@ -228,6 +229,17 @@ impl CredentialGraph {
     /// could grow this process's memory without limit).
     pub fn add_batch(&self, batch: NewCredentialBatch) -> Result<String, CredentialGraphError> {
         let id = Uuid::new_v4().to_string();
+        self.add_batch_as(&id, batch)?;
+        Ok(id)
+    }
+
+    /// [`Self::add_batch`] for a batch that has an `id`: it was in a graph
+    /// before.
+    pub fn add_batch_as(
+        &self,
+        id: &str,
+        batch: NewCredentialBatch,
+    ) -> Result<(), CredentialGraphError> {
         let node = BlankNode::default();
         let order = self.next_order();
         let integer = NamedNode::new(xsd("integer"))?;
@@ -242,7 +254,7 @@ impl CredentialGraph {
             Quad::new(
                 node.clone(),
                 NamedNode::new(ds("batchId"))?,
-                Literal::new_simple_literal(&id),
+                Literal::new_simple_literal(id),
                 GraphName::DefaultGraph,
             ),
             Quad::new(
@@ -328,12 +340,11 @@ impl CredentialGraph {
             &ds("CredentialBatch"),
             &ds("hasCredential"),
             MAX_CREDENTIAL_BATCHES,
-        )?;
-        Ok(id)
+        )
     }
 
     /// All accepted batches, in insertion order - the SPARQL-backed
-    /// equivalent of the original `InMemoryCredentialStore::all()`'s
+    /// equivalent of the original `CredentialStore::all()`'s
     /// clone-the-`Vec` semantics. One joined, fully `ORDER BY`'d query
     /// rather than a per-batch follow-up query, for the same reason
     /// `config-graph::ConfigGraph::policy_jsonld` uses one: a blank node's
@@ -413,7 +424,7 @@ impl CredentialGraph {
 
     /// All `ISSUED`-status credential containers whose `credentialType`
     /// appears in `types`, across every accepted batch - the SPARQL-backed
-    /// equivalent of the original `InMemoryCredentialStore::credentials_of_types`.
+    /// equivalent of the original `CredentialStore::credentials_of_types`.
     ///
     /// The `ds:status "ISSUED"` filter runs inside SPARQL, against a fixed,
     /// hardcoded literal never influenced by caller input. The `types`

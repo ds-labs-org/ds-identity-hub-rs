@@ -324,9 +324,9 @@ async fn main() {
 
     if vault.is_none() {
         tracing::warn!(
-            "no vault configured: the identity keys and the issuer's state (holders, credential \
-             records, revocation list) are new at each start, and what this process signs stops \
-             verifying after a restart"
+            "no vault configured: the identity keys, the issuer's state (holders, credential \
+             records, revocation list) and the credentials received are lost at each restart, and \
+             what this process signs then stops verifying"
         );
     }
     let vault = vault.as_deref().unwrap_or(&EphemeralKeys);

@@ -8,7 +8,7 @@
 //! `ds-sql-dps-rs/config-graph/src/offer.rs`'s `FileOffer`, which is that
 //! crate's own input type rather than something borrowed from `dataplane`.
 //! Keeping this crate independent of `identity-hub-core` is what lets
-//! `identity-hub-core::store::InMemoryCredentialStore` depend on this crate
+//! `identity-hub-core::store::CredentialStore` depend on this crate
 //! (to get a real graph backing its own, unchanged public surface) without
 //! a dependency cycle.
 

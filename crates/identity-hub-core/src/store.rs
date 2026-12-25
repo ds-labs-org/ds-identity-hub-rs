@@ -4,27 +4,35 @@
 //! `StoredCredentialBatch`'s own fields) is unchanged from this crate's
 //! original bare `Mutex<Vec<StoredCredentialBatch>>` - every existing call
 //! site in `identity-hub-http` compiles and behaves exactly as before.
-//! What changed is what backs it: `InMemoryCredentialStore` now wraps a
+//! What changed is what backs it: `CredentialStore` now wraps a
 //! real, SPARQL-addressable RDF graph
 //! ([`identity_hub_graph::CredentialGraph`]) instead of a bare `Vec`, so a
 //! stored credential is a real triple, reachable through Contreforts'
 //! connector interface (`identity-hub-contreforts`) - see
-//! `../../ARCHITECTURE.md`, "Provenance: Contreforts". Still process-lifetime
-//! only, by deliberate MVP choice: see `../../ARCHITECTURE.md`, "No durable
-//! storage" for why that call is repeated here rather than reconsidered.
+//! `../../ARCHITECTURE.md`, "Provenance: Contreforts". The graph is in
+//! memory; the batches are saved in the hub's vault, if it has one, and put
+//! back in the graph at startup: see `../../ARCHITECTURE.md`, "Persistent
+//! received credentials".
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use identity_hub_graph::{CredentialEntry, CredentialGraph, NewCredentialBatch};
+use identity_hub_graph::{
+    CredentialEntry, CredentialGraph, MAX_CREDENTIAL_BATCHES, NewCredentialBatch,
+};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::messages::CredentialContainer;
+use crate::records::{Change, NoRecords, RecordStore, StoreError, Table};
 
 /// One accepted `CredentialMessage`, kept in full (not decomposed at this
 /// layer - decomposition into RDF happens one level down, in
 /// [`identity_hub_graph::CredentialGraph::add_batch`]) so the Storage API's
 /// own correlation fields (`issuerPid`/`holderPid`) survive for the
 /// Presentation API and any future inspection to use.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StoredCredentialBatch {
     pub issuer_pid: String,
     pub holder_pid: Option<String>,
@@ -49,38 +57,84 @@ fn from_graph_entry(entry: CredentialEntry) -> CredentialContainer {
     }
 }
 
-/// Append-only, process-lifetime credential store, real RDF-graph-backed
+/// The credentials received, real RDF-graph-backed
 /// acceptance (not a stub): every `CredentialMessage` the Storage API route
 /// receives is decomposed into triples and inserted unconditionally, which
 /// is what lets the TCK's own `dataspacetck.credentials.correlation.id`
 /// pre-load step succeed - see `../../ARCHITECTURE.md`, "What's
 /// implemented".
-pub struct InMemoryCredentialStore {
+pub struct CredentialStore {
     graph: Arc<CredentialGraph>,
+    /// The ids of the saved batches, oldest first. Held while one is saved.
+    saved: Mutex<VecDeque<String>>,
+    records: Box<dyn RecordStore>,
 }
 
-impl Default for InMemoryCredentialStore {
+impl Default for CredentialStore {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl InMemoryCredentialStore {
+impl CredentialStore {
+    /// An empty store, which saves nothing.
     pub fn new() -> Self {
-        Self {
-            graph: Arc::new(CredentialGraph::open_in_memory().expect("in-memory RDF store opens")),
-        }
+        Self::load(Box::new(NoRecords)).expect("no record can't be read")
     }
 
-    pub fn store(&self, batch: StoredCredentialBatch) {
+    /// The store of what `records` has, which saves there what it receives.
+    pub fn load(records: Box<dyn RecordStore>) -> Result<Self, StoreError> {
+        let store = Self {
+            graph: Arc::new(CredentialGraph::open_in_memory().expect("in-memory RDF store opens")),
+            saved: Mutex::default(),
+            records,
+        };
+        for (id, record) in store.records.load(Table::Received)? {
+            let batch = serde_json::from_slice(&record)
+                .map_err(|e| StoreError(format!("{:?} '{id}': {e}", Table::Received)))?;
+            store.add(&id, batch);
+            store.lock_saved().push_back(id);
+        }
+        Ok(store)
+    }
+
+    fn lock_saved(&self) -> std::sync::MutexGuard<'_, VecDeque<String>> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keeps `batch`: it is durable once this returns, if the hub has a vault.
+    /// Not kept if it can't be saved. Beyond [`MAX_CREDENTIAL_BATCHES`], the
+    /// oldest is deleted, as in the graph.
+    pub fn store(&self, batch: StoredCredentialBatch) -> Result<(), StoreError> {
+        let id = Uuid::new_v4().to_string();
+        let mut changes = vec![Change::Put {
+            table: Table::Received,
+            id: id.clone(),
+            record: serde_json::to_vec(&batch).expect("a batch always serializes"),
+        }];
+        let mut saved = self.lock_saved();
+        let excess = (saved.len() + 1).saturating_sub(MAX_CREDENTIAL_BATCHES);
+        changes.extend(saved.iter().take(excess).map(|id| Change::Delete {
+            table: Table::Received,
+            id: id.clone(),
+        }));
+        self.records.commit(&changes)?;
+        saved.drain(..excess);
+        self.add(&id, batch);
+        saved.push_back(id);
+        Ok(())
+    }
+
+    fn add(&self, id: &str, batch: StoredCredentialBatch) {
+        let batch = NewCredentialBatch {
+            issuer_pid: batch.issuer_pid,
+            holder_pid: batch.holder_pid,
+            status: batch.status,
+            rejection_reason: batch.rejection_reason,
+            credentials: batch.credentials.into_iter().map(to_graph_entry).collect(),
+        };
         self.graph
-            .add_batch(NewCredentialBatch {
-                issuer_pid: batch.issuer_pid,
-                holder_pid: batch.holder_pid,
-                status: batch.status,
-                rejection_reason: batch.rejection_reason,
-                credentials: batch.credentials.into_iter().map(to_graph_entry).collect(),
-            })
+            .add_batch_as(id, batch)
             .expect("credential batch insert into RDF store");
     }
 
@@ -139,21 +193,25 @@ mod tests {
 
     #[test]
     fn stores_and_filters_issued_credentials_by_type() {
-        let store = InMemoryCredentialStore::new();
-        store.store(StoredCredentialBatch {
-            issuer_pid: "issuer-1".to_string(),
-            holder_pid: Some("holder-1".to_string()),
-            status: "ISSUED".to_string(),
-            rejection_reason: None,
-            credentials: vec![container("MembershipCredential")],
-        });
-        store.store(StoredCredentialBatch {
-            issuer_pid: "issuer-2".to_string(),
-            holder_pid: None,
-            status: "REJECTED".to_string(),
-            rejection_reason: Some("nope".to_string()),
-            credentials: vec![container("SensitiveDataCredential")],
-        });
+        let store = CredentialStore::new();
+        store
+            .store(StoredCredentialBatch {
+                issuer_pid: "issuer-1".to_string(),
+                holder_pid: Some("holder-1".to_string()),
+                status: "ISSUED".to_string(),
+                rejection_reason: None,
+                credentials: vec![container("MembershipCredential")],
+            })
+            .unwrap();
+        store
+            .store(StoredCredentialBatch {
+                issuer_pid: "issuer-2".to_string(),
+                holder_pid: None,
+                status: "REJECTED".to_string(),
+                rejection_reason: Some("nope".to_string()),
+                credentials: vec![container("SensitiveDataCredential")],
+            })
+            .unwrap();
 
         let found = store.credentials_of_types(&["MembershipCredential".to_string()]);
         assert_eq!(found.len(), 1);

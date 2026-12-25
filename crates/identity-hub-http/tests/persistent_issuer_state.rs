@@ -762,7 +762,8 @@ fn refusal_to_start(disk: &Disk) -> String {
 
 #[test]
 fn a_record_that_cannot_be_read_stops_the_start() {
-    for table in Table::ALL {
+    // An issuer receives no credentials.
+    for table in Table::ALL.into_iter().filter(|t| *t != Table::Received) {
         let disk = Disk::default();
         let unreadable = (table, "broken".to_string(), b"{".to_vec());
         disk.records.lock().unwrap().push(unreadable);

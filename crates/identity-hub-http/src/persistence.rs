@@ -1,5 +1,6 @@
 //! How the Issuer Service's state is saved: as JSON, in the
-//! [`RecordStore`] of its vault.
+//! [`RecordStore`] of its vault. (The credentials that a Credential Service
+//! receives are saved by their store, `identity_hub_core::store`.)
 //!
 //! Every change is saved before it is made in memory, under the lock of what it
 //! changes. So nothing is answered, sent or published that a restart would

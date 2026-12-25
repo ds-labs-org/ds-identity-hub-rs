@@ -128,20 +128,26 @@ const SENSITIVE_MARKER: &str = "sensitive-vc-jws";
 /// setup step does (via the Storage API, in the real TCK run) - both types
 /// genuinely present and `ISSUED`.
 fn seed_both_credential_types(state: &AppState) {
-    state.store.store(StoredCredentialBatch {
-        issuer_pid: "issuer-pid-membership".to_string(),
-        holder_pid: Some("holder-pid".to_string()),
-        status: "ISSUED".to_string(),
-        rejection_reason: None,
-        credentials: vec![container("MembershipCredential", MEMBERSHIP_MARKER)],
-    });
-    state.store.store(StoredCredentialBatch {
-        issuer_pid: "issuer-pid-sensitive".to_string(),
-        holder_pid: Some("holder-pid".to_string()),
-        status: "ISSUED".to_string(),
-        rejection_reason: None,
-        credentials: vec![container("SensitiveDataCredential", SENSITIVE_MARKER)],
-    });
+    state
+        .store
+        .store(StoredCredentialBatch {
+            issuer_pid: "issuer-pid-membership".to_string(),
+            holder_pid: Some("holder-pid".to_string()),
+            status: "ISSUED".to_string(),
+            rejection_reason: None,
+            credentials: vec![container("MembershipCredential", MEMBERSHIP_MARKER)],
+        })
+        .unwrap();
+    state
+        .store
+        .store(StoredCredentialBatch {
+            issuer_pid: "issuer-pid-sensitive".to_string(),
+            holder_pid: Some("holder-pid".to_string()),
+            status: "ISSUED".to_string(),
+            rejection_reason: None,
+            credentials: vec![container("SensitiveDataCredential", SENSITIVE_MARKER)],
+        })
+        .unwrap();
 }
 
 /// Mints a nested Verifiable-Presentation access token exactly the shape

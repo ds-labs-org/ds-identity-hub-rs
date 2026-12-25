@@ -323,7 +323,8 @@ what stays project-specific, and why:**
   full reasoning and how `credentials_of_types` avoids building a SPARQL
   query from untrusted input.
 
-**Not a durability upgrade:** `CredentialGraph::open_in_memory()` opens an
+**Not a durability upgrade** (since 2026-12-25 the vault saves the credentials,
+see "Persistent received credentials"): `CredentialGraph::open_in_memory()` opens an
 Oxigraph store with no on-disk backing, exactly mirroring
 `ds-sql-dps-rs/config-graph::ConfigGraph::open_in_memory`'s own doc
 comment ("there is no on-disk persistence requirement this small a config
@@ -342,7 +343,7 @@ but nothing here has been run against an actual Contreforts deployment.
 **Tests:** `crates/identity-hub-graph/src/store.rs`'s unit tests exercise
 the SPARQL round trip directly (store a batch, query it back by type,
 confirm a `REJECTED`-status batch's credential is excluded — mirroring
-the original `InMemoryCredentialStore` unit test's own scenario byte for
+the original `CredentialStore` unit test's own scenario byte for
 byte), plus batch/offer field round-tripping, ordering, and arbitrary JSON
 payload shapes. `crates/identity-hub-contreforts/tests/declaration_validates.rs`
 checks `declaration.ttl` against Contreforts' own real SHACL meta-shapes,
@@ -364,9 +365,10 @@ see "DCP TCK conformance snapshot" below, which is unchanged by this work
   arrays, genuinely resolvable over HTTP (`GET /<segment>/did.json`).
 - **The Storage API** (`POST /credentials` on a Credential Service) — a
   real accept-and-store path: parses a `CredentialMessage`, stores every
-  credential container as real RDF triples in `InMemoryCredentialStore`
-  (in-memory, process-lifetime, now Contreforts-backed as of 2026-09-20 -
-  see "Provenance: Contreforts"). **Requires a valid Self-Issued ID Token**
+  credential container as real RDF triples in `CredentialStore`
+  (in memory, Contreforts-backed as of 2026-09-20 - see "Provenance:
+  Contreforts" - and saved in the vault if there is one, see "Persistent
+  received credentials"). **Requires a valid Self-Issued ID Token**
   addressed to this service (`identity_hub_http::auth::verify_bearer_token`
   — the same function the Presentation API and the Issuer Service's
   Credential Request API already used), as of 2026-09-20 — see "What's
@@ -1036,7 +1038,9 @@ including the first (wrong) fixes tried along the way).
 - **No revocation status checking** (`StatusList2021`/
   `BitstringStatusList`) on presented or stored credentials.
 - **No durable storage, but real semantic structure now (2026-09-20).**
-  `InMemoryCredentialStore` (Storage API) and the accepted-offer record
+  Superseded on 2026-12-25 for credentials, which the vault saves (see
+  "Persistent received credentials"); still true of accepted offers.
+  `CredentialStore` (Storage API) and the accepted-offer record
   (Credential Offer API) are no longer a bare `Vec`/no-structure blob: a
   stored credential batch and an accepted offer are now real RDF triples in
   an embedded Oxigraph store (`identity-hub-graph`), addressed by blank
@@ -1099,7 +1103,7 @@ including the first (wrong) fixes tried along the way).
     via a single SPARQL 1.1 `DELETE WHERE`, every quad of the oldest-by-
     `ds:order` nodes past the cap *and* of each `ds:hasCredential`/
     `ds:offersCredential` child blank node they point at, so no orphan
-    triples leak. `identity_hub_core::store::InMemoryCredentialStore` (the
+    triples leak. `identity_hub_core::store::CredentialStore` (the
     Storage API's own backing store) needed no cap of its own: it reads and
     writes through this same graph, so it inherits the bound for free —
     confirmed by `identity-hub-core/tests/bounded_credential_store.rs`, not
@@ -1262,7 +1266,6 @@ Limits:
 - OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
   at most, and an offer not yet redeemed has to be made again. Nor is
   the cache of `jti` values already seen.
-- In Credential Service mode, only the keys are saved.
 - The records of a DID follow its `--did-host`: under another host, the
   hub starts with an empty state (and credentials issued before point to the
   former one for their revocation list).
@@ -1287,6 +1290,35 @@ record was deleted.
 - To settle: whether to require a DCP token from the caller, rate limits, and
   whether an operator needs it (the admin API already finds a record by
   `statusListIndex`, with a `filterExpression`).
+
+## Persistent received credentials
+
+**2026-12-25.** With a vault, a Credential Service keeps the credentials it
+receives, over DCP and over OID4VCI. Before, a restart lost them all, though
+their issuers had seen them accepted, and each had to be requested again.
+
+The RDF graph stays in memory. Each delivery is saved as one JSON record in a
+table of its own (`Table::Received`), and all are put back in the graph at startup,
+in the same order and with the same ids. `CredentialStore` does both, so that no
+path can store a credential without saving it.
+
+- **Saved before it is accepted**, as for the issuer's state. If it can't be, the
+  Storage API answers `500` and nothing is kept: the issuer then doesn't take it
+  as delivered. Over OID4VCI, redeeming answers `500`, but the offer is used up:
+  a new one is needed. Every later change is refused until a restart.
+- **A record that can't be read stops the hub at startup**, rather than
+  leave a credential out.
+- **The limit is the graph's**, 2048 deliveries: the oldest is deleted for a new one,
+  in the vault too.
+
+Limits:
+
+- **The oldest delivery is deleted even if its credentials are still valid**, and
+  expired ones are only deleted that way. Restarts no longer empty the store, so
+  a wallet that renews short-lived credentials for long enough can lose a long-lived one.
+- Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.
+- As for the issuer, the records follow the `--did-host`, and restoring a backup loses
+  the credentials received since.
 
 ## Trusted issuers registry
 
@@ -1369,7 +1401,7 @@ Without it the routes and the `--oid4vci-*` flags are not compiled in
   the same checks the DCP Storage API applies (`check_trusted_issuer`, deny
   by default, and `validation::verify_credential_proofs`) plus two
   wallet-specific ones: bound (`sub`) to this Credential Service's own DID,
-  and not expired. It lands in the same `InMemoryCredentialStore` as DCP
+  and not expired. It lands in the same `CredentialStore` as DCP
   deliveries (filed under its most specific type), so DCP's Presentation API discloses it under the usual scope
   rules with no further step.
 - **Operator endpoints.** Neither spec defines how an issuer mints an offer
@@ -1806,18 +1838,21 @@ ds-identity-hub-rs/
     identity-hub-core/     Domain types: DID/service-identity construction,
                             VPP/CIP wire-message shapes, the
                             Contreforts-backed credential store's public
-                            surface (InMemoryCredentialStore, wrapping
+                            surface (CredentialStore, wrapping
                             identity-hub-graph), scope-to-type matcher, the
                             embedded STS. Built on ds-dcp-core-rs.
       tests/
         bounded_credential_store.rs
-                            Confirms InMemoryCredentialStore inherits
+                            Confirms CredentialStore inherits
                             identity-hub-graph's MAX_CREDENTIAL_BATCHES cap
                             through its own public surface (store/all/
                             credentials_of_types) - the shape POST
                             /credentials actually goes through (2026-09-20
                             security audit, MEDIUM - real HTTP not needed,
                             drives the store directly).
+        saved_credential_store.rs
+                            A store loaded from its records is the same, cap
+                            included; what can't be saved isn't kept.
     identity-hub-graph/    Embedded Oxigraph RDF store: accepted credential
                             batches and accepted credential offers as real,
                             SPARQL-addressable triples. Own domain types
