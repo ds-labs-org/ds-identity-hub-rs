@@ -51,12 +51,15 @@ jobs:
       - name: Run tests (trusted-issuers-registry feature)
         run: cargo test -p identity-hub-http --features trusted-issuers-registry
 
-      # VC 1.1 is legacy, behind the default `vc11` feature: the hub must also
-      # work without it. `--workspace` would turn it back on.
-      - name: Run clippy (without VC 1.1)
-        run: cargo clippy -p identity-hub-core -p identity-hub-http --all-targets --no-default-features -- -D warnings
+      # VC 1.1 (`vc11`) and OID4VCI (`oid4vci`) are default features the hub
+      # must also work without. `--workspace` would turn them back on.
+      - name: Run clippy (without VC 1.1, without OID4VCI, without either)
+        run: |
+          for features in oid4vci vc11 ""; do
+            cargo clippy -p identity-hub-core -p identity-hub-http --all-targets --no-default-features --features "$features" -- -D warnings
+          done
 
-      - name: Run tests (without VC 1.1)
+      - name: Run tests (without VC 1.1 and OID4VCI)
         run: cargo test -p identity-hub-core -p identity-hub-http --no-default-features
 
       # Same for the persistent key vault, whose storage engine is young.

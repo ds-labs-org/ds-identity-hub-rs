@@ -51,6 +51,7 @@ impl CredentialFormat {
 
     /// Its OID4VCI Credential Format Identifier. OID4VCI 1.0 defines none for
     /// VC 2.0 with JOSE, and recommends the media type for a new one.
+    #[cfg(feature = "oid4vci")]
     pub fn oid4vci(self) -> &'static str {
         match self {
             #[cfg(feature = "vc11")]

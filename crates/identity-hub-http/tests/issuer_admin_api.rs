@@ -1257,16 +1257,19 @@ async fn issued_credentials_carry_their_issuance_and_expiration_dates() {
         .unwrap()
         .to_string();
 
-    let wallet = FakeHolder::spawn("oid4vci-holder").await;
-    let response = redeem_oid4vci(&hub, &wallet).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body: Value = response.json().await.unwrap();
-    let redeemed = body["credentials"][0]["credential"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    #[allow(unused_mut)]
+    let mut issued = vec![("DCP", delivered)];
+    #[cfg(feature = "oid4vci")]
+    {
+        let wallet = FakeHolder::spawn("oid4vci-holder").await;
+        let response = redeem_oid4vci(&hub, &wallet).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        let redeemed = &body["credentials"][0]["credential"];
+        issued.push(("OID4VCI", redeemed.as_str().unwrap().to_string()));
+    }
 
-    for (path, jws) in [("DCP", delivered), ("OID4VCI", redeemed)] {
+    for (path, jws) in issued {
         let vc = jws_payload(&jws);
         let iat = vc["iat"].as_u64().unwrap();
         let exp = vc["exp"].as_u64().unwrap();
@@ -1378,6 +1381,7 @@ async fn a_credential_is_not_issued_without_a_required_value() {
 }
 
 /// Over OID4VCI too, claims included.
+#[cfg(feature = "oid4vci")]
 #[tokio::test]
 async fn oid4vci_issues_the_configured_claims_or_nothing() {
     let hub = spawn_hub(HolderApproval::Auto).await;
@@ -1742,6 +1746,7 @@ async fn admin_bearer_scheme_is_case_insensitive() {
 
 /// Runs the Pre-Authorized Code flow end to end for `holder`'s `did:web`
 /// key: operator offer, token, nonce, credential request.
+#[cfg(feature = "oid4vci")]
 async fn redeem_oid4vci(hub: &Hub, holder: &FakeHolder) -> reqwest::Response {
     use identity_hub_core::oid4vci::{PRE_AUTHORIZED_CODE_GRANT, build_jwt_proof};
     let config = &hub.state.config;
@@ -1800,6 +1805,7 @@ async fn redeem_oid4vci(hub: &Hub, holder: &FakeHolder) -> reqwest::Response {
         .expect("credential request completes")
 }
 
+#[cfg(feature = "oid4vci")]
 #[tokio::test]
 async fn an_oid4vci_credential_is_recorded_and_revocable() {
     let hub = spawn_hub(HolderApproval::Manual).await;
@@ -1851,6 +1857,7 @@ async fn an_oid4vci_credential_is_recorded_and_revocable() {
     );
 }
 
+#[cfg(feature = "oid4vci")]
 #[tokio::test]
 async fn a_rejected_holder_cannot_redeem_an_oid4vci_offer() {
     let hub = spawn_hub(HolderApproval::Auto).await;

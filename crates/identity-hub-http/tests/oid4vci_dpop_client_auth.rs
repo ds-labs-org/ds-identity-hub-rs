@@ -7,6 +7,7 @@
 //! token response, and an `sd_jwt_vc` credential. The offer arrives the way
 //! the conformance suite delivers it: a GET on the Wallet's Credential
 //! Offer Endpoint.
+#![cfg(feature = "oid4vci")]
 
 use std::sync::{Arc, Mutex};
 

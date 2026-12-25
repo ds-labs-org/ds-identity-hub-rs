@@ -265,6 +265,7 @@ pub struct AppState {
     /// OID4VCI Credential Issuer state (Issuer Service mode): offers,
     /// pre-authorized codes, access tokens and `c_nonce`s - see
     /// `crate::oid4vci`. Unused, and empty, in Credential Service mode.
+    #[cfg(feature = "oid4vci")]
     pub oid4vci: crate::oid4vci::IssuerState,
 }
 
@@ -380,6 +381,7 @@ impl AppState {
             #[cfg(feature = "trusted-issuers-registry")]
             registry_trust,
             seen_jti: Mutex::new(SeenJtiCache::new(MAX_SEEN_JTI)),
+            #[cfg(feature = "oid4vci")]
             oid4vci: crate::oid4vci::IssuerState::default(),
         })
     }

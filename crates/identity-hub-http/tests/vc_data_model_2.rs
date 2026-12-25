@@ -486,6 +486,7 @@ async fn the_storage_api_checks_vc_2_0_credentials() {
 
 /// OID4VCI 1.0 defines no format for VC 2.0 with JOSE; it recommends the
 /// media type as the identifier of a new one.
+#[cfg(feature = "oid4vci")]
 #[tokio::test]
 async fn a_vc_2_0_credential_is_redeemed_over_oid4vci() {
     let issuer = Service::issuer().await;

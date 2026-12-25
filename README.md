@@ -59,7 +59,7 @@ EDC's does; whoever has its client secret can act as the participant.
 Each mode also speaks
 [OID4VCI 1.0](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html)
 on the same port, next to DCP (Pre-Authorized Code flow, `vc+jwt` or `jwt_vc_json`,
-`jwt` key proofs):
+`jwt` key proofs), unless built without the `oid4vci` feature:
 
 - **Issuer Service = OID4VCI Credential Issuer** — `GET
   /.well-known/openid-credential-issuer`, `GET
@@ -332,14 +332,27 @@ The hub issues, stores and presents credentials of both DCP profiles:
 VC 1.1 is legacy, behind the `vc11` Cargo feature, which is on by default.
 Without it the hub neither issues, stores nor presents VC 1.1 credentials, has
 no StatusList2021 endpoint, and does not start with an `--issuer-config` that
-asks for `VC1_0_JWT`:
-
-```sh
-cargo build --release -p identity-hub-http --no-default-features
-```
+asks for `VC1_0_JWT`. See "Leaving features out" to build it that way.
 
 **Upgrading:** a definition that names no format was issued as VC 1.1 until
 2026-12-25, and is now VC 2.0. Add `"format": "VC1_0_JWT"` to keep it as it was.
+
+### Leaving features out
+
+Two Cargo features are on by default, and can be left out of a build:
+
+| Feature | Without it |
+|---|---|
+| `vc11` | VC 2.0 credentials only |
+| `oid4vci` | DCP only: neither the issuer's nor the wallet's OID4VCI endpoints exist, and the hub does not start with an `--oid4vci-*` flag |
+
+`--no-default-features` leaves both out; name the one to keep:
+
+```sh
+cargo build --release -p identity-hub-http --no-default-features                     # neither
+cargo build --release -p identity-hub-http --no-default-features --features oid4vci  # no VC 1.1
+cargo build --release -p identity-hub-http --no-default-features --features vc11     # no OID4VCI
+```
 
 Issuer Admin API flags (issuer-service only):
 
