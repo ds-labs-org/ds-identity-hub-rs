@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use identity_hub_core::keys::KeyStore;
 use identity_hub_core::records::{Change, RecordStore, Table, Vault};
 use identity_hub_vault_oxnative::OxnativeVault;
+use oxnative::{ColumnFamily, ColumnFamilyDefinition, Db, DbOptions, VaultKey, VaultOptions};
 use tempfile::TempDir;
 
 const DID: &str = "did:web:hub.example:issuer-service";
@@ -313,4 +314,164 @@ fn loading_again_or_after_a_commit_gives_what_is_saved() {
     records.commit(&changes).unwrap();
     assert_eq!(loaded(&*records, Table::Holders), pairs(&[("a", "2")]));
     assert_eq!(loaded(&*records, Table::Credentials), pairs(&[("c", "2")]));
+}
+
+/// The vault without this crate, to write in it what this crate never does.
+fn raw(fixture: &Fixture) -> (Db, ColumnFamily) {
+    const KEYS_CF: &str = "identity_keys";
+    let db = Db::open_read_write_with_vault(
+        &fixture.vault(),
+        vec![ColumnFamilyDefinition {
+            name: KEYS_CF,
+            use_iter: false,
+            min_prefix_size: 0,
+            unordered_writes: false,
+        }],
+        DbOptions::default(),
+        VaultOptions {
+            key: VaultKey::new([7; 32]),
+            vault_column_families: vec![KEYS_CF],
+        },
+    )
+    .unwrap();
+    let keys = db.column_family(KEYS_CF).unwrap();
+    (db, keys)
+}
+
+fn raw_key(table: Table, number: &[u8]) -> Vec<u8> {
+    [b"records\0", DID.as_bytes(), b"\0", &[table as u8], number].concat()
+}
+
+fn records_error(fixture: &Fixture) -> String {
+    match fixture.open().records(DID) {
+        Ok(_) => panic!("the records were read"),
+        Err(e) => e.to_string(),
+    }
+}
+
+#[test]
+fn a_record_of_an_unknown_format_is_refused() {
+    let number = &[0; 8][..];
+    let cases: [(&[u8], &[u8]); 5] = [
+        (number, b""),
+        // Another version.
+        (number, b"\x02\0\0\0\x01a1"),
+        // An id longer than the value, and one that isn't text.
+        (number, b"\x01\0\0\0\x09a1"),
+        (number, b"\x01\0\0\0\x01\xff1"),
+        (&[0; 7], b"\x01\0\0\0\x01a1"),
+    ];
+    for (number, value) in cases {
+        let fixture = Fixture::new();
+        let records = fixture.open().records(DID).unwrap();
+        records.commit(&[put(Table::Holders, "a", "1")]).unwrap();
+        drop(records);
+        let (db, keys) = raw(&fixture);
+        db.insert(&keys, &raw_key(Table::Credentials, number), value)
+            .unwrap();
+        db.flush().unwrap();
+        drop((db, keys));
+        let error = records_error(&fixture);
+        assert!(
+            error.contains("Credentials: unknown record format"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_record_altered_on_disk_is_refused() {
+    let fixture = Fixture::new();
+    let key = raw_key(Table::Credentials, &[0; 8]);
+    {
+        // In a table file, where most records of a large vault are.
+        let (db, keys) = raw(&fixture);
+        let mut file = db.new_sst_file_for(&keys).unwrap();
+        file.insert(&key, b"\x01\0\0\0\x01a1").unwrap();
+        let file = file.finish().unwrap();
+        db.insert_stt_files(&[(keys, file)]).unwrap();
+    }
+    let records = fixture.open().records(DID).unwrap();
+    assert_eq!(loaded(&*records, Table::Credentials), pairs(&[("a", "1")]));
+    drop(records);
+
+    let mut altered = 0;
+    for path in files(&fixture.vault().join("fjall")) {
+        let mut bytes = fs::read(&path).unwrap();
+        // The sealed value follows its key, whose zeros are compressed.
+        let start = raw_key(Table::Credentials, &[]);
+        if let Some(at) = bytes.windows(start.len()).position(|w| w == start) {
+            bytes[at + start.len() + 30] ^= 1;
+            fs::write(&path, bytes).unwrap();
+            altered += 1;
+        }
+    }
+    assert_eq!(altered, 1);
+    let error = records_error(&fixture);
+    assert!(error.contains("Credentials: "), "{error}");
+}
+
+/// The disk refuses a write (as when it is full) in a process of its own: the
+/// limit on the size of files is for a whole process.
+#[cfg(target_os = "linux")]
+#[test]
+fn after_a_failed_commit_every_change_is_refused_until_a_restart() {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+
+    const CHILD: &str = "VAULT_TEST_FAILED_COMMIT";
+    let saved = pairs(&[("a", "1"), ("b", "2")]);
+
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = PathBuf::from(dir);
+        let vault = OxnativeVault::open(&dir.join("vault"), &dir.join("vault.key")).unwrap();
+        let records = vault.records(DID).unwrap();
+        records.commit(&[put(Table::Holders, "b", "2")]).unwrap();
+
+        let unlimited = getrlimit(Resource::Fsize);
+        let mut limited = unlimited;
+        limited.current = Some(256 << 10);
+        setrlimit(Resource::Fsize, limited).unwrap();
+        // Part of it can be written.
+        let large = "x".repeat(1 << 20);
+        let failed = records.commit(&[
+            put(Table::Holders, "a", "lost"),
+            put(Table::Holders, "c", &large),
+        ]);
+        setrlimit(Resource::Fsize, unlimited).unwrap();
+        let error = failed.unwrap_err().to_string();
+        assert!(error.contains("File too large"), "{error}");
+
+        for _ in 0..2 {
+            let refused = records.commit(&[put(Table::Holders, "d", "4")]);
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("restart the hub"), "{error}");
+        }
+        assert_eq!(loaded(&*records, Table::Holders), saved);
+        return;
+    }
+
+    let fixture = Fixture::new();
+    let records = fixture.open().records(DID).unwrap();
+    records.commit(&[put(Table::Holders, "a", "1")]).unwrap();
+    drop(records);
+
+    // Ignored, the signal of the limit doesn't kill: the write fails.
+    let output = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; exec \"$@\"", "sh"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--nocapture"])
+        .arg("after_a_failed_commit_every_change_is_refused_until_a_restart")
+        .env(CHILD, fixture.dir.path())
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && log.contains("1 passed"), "{log}");
+
+    let records = fixture.open().records(DID).unwrap();
+    assert_eq!(loaded(&*records, Table::Holders), saved);
+    records.commit(&[put(Table::Holders, "d", "4")]).unwrap();
+    drop(records);
+    let records = fixture.open().records(DID).unwrap();
+    let expected = pairs(&[("a", "1"), ("b", "2"), ("d", "4")]);
+    assert_eq!(loaded(&*records, Table::Holders), expected);
 }

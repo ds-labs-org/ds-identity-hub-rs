@@ -1604,6 +1604,7 @@ dependencies = [
  "ds-dcp-core-rs",
  "identity-hub-core",
  "oxnative",
+ "rustix",
  "tempfile",
  "zeroize",
 ]
