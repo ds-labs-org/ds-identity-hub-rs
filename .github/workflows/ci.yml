@@ -51,26 +51,20 @@ jobs:
       - name: Run tests (trusted-issuers-registry feature)
         run: cargo test -p identity-hub-http --features trusted-issuers-registry
 
-      # VC 1.1 (`vc11`) and OID4VCI (`oid4vci`) are default features the hub
-      # must also work without. `--workspace` would turn them back on.
-      - name: Run clippy (without VC 1.1, without OID4VCI, without either)
+      # VC 1.1 (`vc11`), OID4VCI (`oid4vci`) and the vault (`vault-oxnative`)
+      # are default features the hub must also work without. `--workspace` would
+      # turn them back on.
+      - name: Run clippy (with only some of the default features)
         run: |
-          for features in oid4vci vc11 ""; do
+          for features in vc11,oid4vci oid4vci,vault-oxnative vc11,vault-oxnative ""; do
             cargo clippy -p identity-hub-core -p identity-hub-http --all-targets --no-default-features --features "$features" -- -D warnings
           done
 
-      - name: Run tests (without VC 1.1 and OID4VCI)
+      - name: Run tests (without the default features)
         run: cargo test -p identity-hub-core -p identity-hub-http --no-default-features
 
-      # Same for the persistent key vault, whose storage engine is young.
-      - name: Default build has no oxnative dependency
-        run: "! cargo tree -e normal -p identity-hub-http | grep -q oxnative"
-
-      - name: Run clippy (vault-oxnative feature)
-        run: cargo clippy -p identity-hub-http --all-targets --features vault-oxnative -- -D warnings
-
-      - name: Run tests (vault-oxnative feature)
-        run: cargo test -p identity-hub-http --features vault-oxnative
+      - name: A build without the vault has no oxnative dependency
+        run: "! cargo tree -e normal -p identity-hub-http --no-default-features | grep -q oxnative"
 
   dcp-tck:
     name: DCP TCK conformance (Credential Service scope)

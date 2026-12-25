@@ -19,7 +19,13 @@
 //! in. The definition catalog is admin-only but capped all the same
 //! ([`MAX_CREDENTIAL_DEFINITIONS`]). Issued-credential records cannot
 //! outnumber the status list's bits ([`STATUS_LIST_BITS`]), since every
-//! record owns one index for its lifetime.
+//! record owns one index for its lifetime. They are deleted some time after
+//! the credential expires (`AppState::purge_expired`).
+//!
+//! ## Saved before it counts
+//!
+//! Whatever changes one of these structures takes the [`Records`] to save the
+//! change in, and does nothing if that fails. See [`crate::persistence`].
 //!
 //! ## Lock order
 //!
@@ -29,7 +35,7 @@
 //! across an `.await`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 
 use base64::Engine;
@@ -37,10 +43,13 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use identity_hub_core::credential::CredentialFormat;
+use identity_hub_core::records::{StoreError, Table};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::issuer_config::{Attestations, IssuerConfig, MappingDefinition};
+use crate::persistence::{Changes, Records};
 
 /// Maximum number of credential definitions in the catalog.
 pub const MAX_CREDENTIAL_DEFINITIONS: usize = 256;
@@ -51,6 +60,12 @@ pub const MAX_HOLDERS: usize = 4096;
 /// (after deduplication); more is `400`. Each id costs one signature and
 /// one status-list index per delivery attempt.
 pub const MAX_REQUEST_CREDENTIALS: usize = 16;
+/// Longest `holderPid` of a Credential Request, which is saved with its
+/// process. The holder picks it: a UUID, or a URI.
+pub const MAX_HOLDER_PID_BYTES: usize = 256;
+/// Longest access token (the `token` claim) of a Credential Request, saved
+/// until the delivery is over. Far more than a JWT with a few claims needs.
+pub const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
 /// At most this many SUBMITTED (awaiting approval) processes per holder; a
 /// further request from that holder is `503` until the operator decides.
 pub const MAX_PENDING_PROCESSES_PER_HOLDER: usize = 8;
@@ -97,13 +112,24 @@ pub enum IssuerError {
     Conflict(String),
     /// 503: a bounded structure is full.
     Full(String),
+    /// 500: the change could not be saved, and was not made.
+    Storage(StoreError),
+}
+
+impl From<StoreError> for IssuerError {
+    fn from(e: StoreError) -> Self {
+        Self::Storage(e)
+    }
 }
 
 impl std::fmt::Display for IssuerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Invalid(why) | Self::NotFound(why) | Self::Conflict(why) | Self::Full(why)) =
-            self;
-        f.write_str(why)
+        match self {
+            Self::Invalid(why) | Self::NotFound(why) | Self::Conflict(why) | Self::Full(why) => {
+                f.write_str(why)
+            }
+            Self::Storage(e) => write!(f, "the change could not be saved: {e}"),
+        }
     }
 }
 
@@ -113,14 +139,14 @@ impl std::fmt::Display for IssuerError {
 /// and echoed back for console parity with EDC but not evaluated (see
 /// `../../ARCHITECTURE.md`); what the rest does is in
 /// [`crate::issuer_config`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialDefinition {
     pub id: String,
     pub credential_type: String,
     pub format: CredentialFormat,
     /// The DCP profile alias of `format`, which is how EDC names it.
-    pub profile: &'static str,
+    pub profile: String,
     /// Contexts defining the claims, after the data model's own.
     pub additional_context: Vec<String>,
     pub validity: u64,
@@ -229,7 +255,7 @@ impl CredentialDefinitionInput {
             id: self.id,
             credential_type: self.credential_type,
             format,
-            profile: format.profile(),
+            profile: format.profile().to_string(),
             additional_context,
             validity,
             json_schema_url: self.json_schema_url,
@@ -244,15 +270,47 @@ impl CredentialDefinitionInput {
 
 /// The catalog, in insertion order (what `/metadata` lists, configured
 /// entries first).
+///
+/// Only what the admin API changed is saved, over the configuration: a changed
+/// or new definition, or `None` for a deleted one. So a definition that the
+/// admin API never touched follows its configuration file, and one it did
+/// touch no longer does.
 pub struct DefinitionCatalog {
     definitions: Vec<CredentialDefinition>,
+    /// The ids of the configuration's own.
+    configured: HashSet<String>,
 }
 
 impl DefinitionCatalog {
-    pub fn configured(config: &IssuerConfig, now: u64) -> Self {
-        Self {
-            definitions: config.definitions(now),
+    pub fn load(config: &IssuerConfig, now: u64, records: &Records) -> Result<Self, StoreError> {
+        let definitions = config.definitions(now);
+        let mut catalog = Self {
+            configured: definitions.iter().map(|d| d.id.clone()).collect(),
+            definitions,
+        };
+        let changes = records.load::<Option<CredentialDefinition>>(Table::Definitions)?;
+        for (id, changed) in changes {
+            if catalog.configured.contains(&id) {
+                tracing::warn!(
+                    id,
+                    "the admin API changed or deleted this credential definition: its \
+                     configuration is ignored"
+                );
+            }
+            let Some(definition) = changed else {
+                catalog.definitions.retain(|d| d.id != id);
+                continue;
+            };
+            let known = &config.attestations;
+            if let Err(e) = known.check(&definition.attestations, &definition.mappings) {
+                tracing::warn!(id, error = %e, "this credential definition can't be issued");
+            }
+            match catalog.definitions.iter_mut().find(|d| d.id == id) {
+                Some(existing) => *existing = definition,
+                None => catalog.definitions.push(definition),
+            }
         }
+        Ok(catalog)
     }
 
     pub fn all(&self) -> &[CredentialDefinition] {
@@ -263,7 +321,11 @@ impl DefinitionCatalog {
         self.definitions.iter().find(|d| d.id == id)
     }
 
-    pub fn create(&mut self, definition: CredentialDefinition) -> Result<(), IssuerError> {
+    pub fn create(
+        &mut self,
+        definition: CredentialDefinition,
+        records: &Records,
+    ) -> Result<(), IssuerError> {
         if self.get(&definition.id).is_some() {
             return Err(IssuerError::Conflict(format!(
                 "credential definition '{}' already exists",
@@ -275,6 +337,7 @@ impl DefinitionCatalog {
                 "at most {MAX_CREDENTIAL_DEFINITIONS} credential definitions"
             )));
         }
+        records.save(Changes::default().put(Table::Definitions, &definition.id, &definition))?;
         self.definitions.push(definition);
         Ok(())
     }
@@ -283,6 +346,7 @@ impl DefinitionCatalog {
     pub fn update(
         &mut self,
         mut definition: CredentialDefinition,
+        records: &Records,
     ) -> Result<CredentialDefinition, IssuerError> {
         let existing = self
             .definitions
@@ -292,20 +356,26 @@ impl DefinitionCatalog {
                 IssuerError::NotFound(format!("no credential definition '{}'", definition.id))
             })?;
         definition.created_at = existing.created_at;
+        records.save(Changes::default().put(Table::Definitions, &definition.id, &definition))?;
         *existing = definition.clone();
         Ok(definition)
     }
 
-    pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.definitions.len();
+    pub fn remove(&mut self, id: &str, records: &Records) -> Result<(), StoreError> {
+        let changes = Changes::default();
+        records.save(if self.configured.contains(id) {
+            changes.put(Table::Definitions, id, &None::<CredentialDefinition>)
+        } else {
+            changes.delete(Table::Definitions, id)
+        })?;
         self.definitions.retain(|d| d.id != id);
-        before != self.definitions.len()
+        Ok(())
     }
 }
 
 // ---- holders ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HolderStatus {
     Pending,
@@ -313,7 +383,7 @@ pub enum HolderStatus {
     Rejected,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Holder {
     pub holder_id: String,
@@ -412,6 +482,17 @@ fn uppercase_escapes(s: &str) -> String {
 }
 
 impl HolderRegistry {
+    pub fn load(records: &Records) -> Result<Self, StoreError> {
+        let mut registry = Self::default();
+        for (id, holder) in records.load::<Holder>(Table::Holders)? {
+            registry
+                .check_new(&holder)
+                .map_err(|e| StoreError(format!("holder '{id}': {e}")))?;
+            registry.add(holder);
+        }
+        Ok(registry)
+    }
+
     pub fn len(&self) -> usize {
         self.holders.len()
     }
@@ -422,10 +503,6 @@ impl HolderRegistry {
 
     pub fn get(&self, holder_id: &str) -> Option<&Holder> {
         self.holders.get(holder_id)
-    }
-
-    pub fn get_mut(&mut self, holder_id: &str) -> Option<&mut Holder> {
-        self.holders.get_mut(holder_id)
     }
 
     /// The holder whose DID is `did` in any spelling [`holder_key`] folds.
@@ -441,15 +518,21 @@ impl HolderRegistry {
 
     /// Inserts a new holder: `409` on a duplicate id or DID, `503` when the
     /// registry is full.
-    pub fn insert(&mut self, holder: Holder) -> Result<Holder, IssuerError> {
+    pub fn insert(&mut self, holder: Holder, records: &Records) -> Result<Holder, IssuerError> {
+        self.check_new(&holder)?;
+        records.save(Changes::default().holder(&holder))?;
+        self.add(holder.clone());
+        Ok(holder)
+    }
+
+    fn check_new(&self, holder: &Holder) -> Result<(), IssuerError> {
         if self.holders.contains_key(&holder.holder_id) {
             return Err(IssuerError::Conflict(format!(
                 "holder '{}' already exists",
                 holder.holder_id
             )));
         }
-        let key = holder_key(&holder.did);
-        if let Some(existing) = self.by_did.get(&key).and_then(|id| self.holders.get(id)) {
+        if let Some(existing) = self.by_did(&holder.did) {
             return Err(IssuerError::Conflict(format!(
                 "a holder with did '{}' already exists",
                 existing.did
@@ -460,17 +543,25 @@ impl HolderRegistry {
                 "holder registry is full ({MAX_HOLDERS})"
             )));
         }
-        self.by_did.insert(key, holder.holder_id.clone());
-        self.order.push(holder.holder_id.clone());
-        self.holders
-            .insert(holder.holder_id.clone(), holder.clone());
-        Ok(holder)
+        Ok(())
+    }
+
+    fn add(&mut self, holder: Holder) {
+        let id = holder.holder_id.clone();
+        self.by_did.insert(holder_key(&holder.did), id.clone());
+        self.order.push(id.clone());
+        self.holders.insert(id, holder);
+    }
+
+    /// Replaces the record of a holder, already saved. Its DID doesn't change.
+    pub fn replace(&mut self, holder: Holder) {
+        self.holders.insert(holder.holder_id.clone(), holder);
     }
 }
 
 // ---- issuance processes ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProcessState {
     /// Waiting for the holder to be approved.
@@ -506,7 +597,7 @@ impl ProcessState {
 
 /// One accepted DCP Credential Request. Its `id` is the DCP `issuerPid`
 /// (and the `Location: /requests/{id}` the request was answered with).
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuanceProcess {
     pub id: String,
@@ -521,7 +612,8 @@ pub struct IssuanceProcess {
     /// The access token the holder put in its own Self-Issued ID Token's
     /// `token` claim, echoed back on delivery per
     /// `credential.issuance.protocol.md` step 7. Never exposed on the admin
-    /// API: it is the holder's bearer credential.
+    /// API: it is the holder's bearer credential. Forgotten once the process
+    /// is over.
     #[serde(skip)]
     pub delivery_bearer: Option<String>,
     /// Set (under the requests lock) when the delivery task actually
@@ -535,20 +627,50 @@ impl IssuanceProcess {
     pub fn transition(&mut self, state: ProcessState, now: u64) {
         self.state = state;
         self.state_timestamp = now;
+        if state.is_terminal() {
+            self.delivery_bearer = None;
+        }
+    }
+}
+
+/// An [`IssuanceProcess`] as it is saved: with the holder's token, which the
+/// admin API never shows.
+#[derive(Serialize, Deserialize)]
+pub struct StoredProcess {
+    #[serde(flatten)]
+    process: IssuanceProcess,
+    delivery_bearer: Option<String>,
+}
+
+impl From<IssuanceProcess> for StoredProcess {
+    fn from(process: IssuanceProcess) -> Self {
+        Self {
+            delivery_bearer: process.delivery_bearer.clone(),
+            process,
+        }
+    }
+}
+
+impl From<StoredProcess> for IssuanceProcess {
+    fn from(stored: StoredProcess) -> Self {
+        Self {
+            delivery_bearer: stored.delivery_bearer,
+            ..stored.process
+        }
     }
 }
 
 // ---- issued credentials and the status list ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CredentialRecordStatus {
     Active,
     Revoked,
 }
 
-/// One credential the hub signed and delivered successfully.
-#[derive(Debug, Clone, Serialize)]
+/// One credential the hub signed, recorded before it is sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IssuedCredential {
     pub id: String,
@@ -562,26 +684,28 @@ pub struct IssuedCredential {
     pub expires_at: u64,
     pub status: CredentialRecordStatus,
     pub status_list_index: usize,
+    /// Whether the holder is known to have it. `false` while it is being
+    /// sent, and for good if the hub never learned how that ended.
+    pub delivery_confirmed: bool,
 }
 
 /// The revocation bitstring behind both status lists (StatusList2021 and
 /// Bitstring Status List): a credential has one index whatever its format, so
 /// each list also has the revoked credentials of the other, at indexes none
 /// of its own refer to. Bit `i` is the most significant
-/// bit first of byte `i / 8`. Indexes are handed out sequentially; an index
-/// whose delivery failed goes back to a free list and is handed out again
-/// first (lowest first), so a holder whose Storage API always fails cannot
-/// exhaust the list (review finding, 2026-10-14). That is safe because a
-/// bit is only ever set by revoking an issued-credential record, and a
-/// released index never got one: only indexes of credentials actually
-/// issued stay allocated. (If a Storage API answered non-2xx but kept the
-/// VC anyway, that VC may later share its index with a new credential;
-/// revoking the new one would then also make the unofficial copy read as
-/// revoked - fail-safe.)
+/// bit first of byte `i / 8`.
+///
+/// An index is picked at random among the free ones, as both specifications
+/// recommend: in sequence, an index would say how many credentials were issued
+/// before it, and which were issued together. It is taken for as long as the
+/// credential has a record: until some time after it expired, or until its
+/// delivery fails before anything was sent. Then its bit is cleared and it can
+/// be picked again.
 pub struct StatusList {
     bits: Vec<u8>,
-    next_index: usize,
-    free: std::collections::BTreeSet<usize>,
+    /// One bit per index that a credential has.
+    taken: Vec<u64>,
+    taken_count: usize,
     /// The last signed list credential of each format and until when to serve
     /// it, so the public, unauthenticated endpoints do not gzip and ECDSA-sign
     /// on every hit; dropped whenever a bit changes.
@@ -592,38 +716,66 @@ impl Default for StatusList {
     fn default() -> Self {
         Self {
             bits: vec![0; STATUS_LIST_BITS / 8],
-            next_index: 0,
-            free: Default::default(),
+            taken: vec![0; STATUS_LIST_BITS / 64],
+            taken_count: 0,
             cached: BTreeMap::new(),
         }
     }
 }
 
 impl StatusList {
-    /// The next unused index, or `None` once all [`STATUS_LIST_BITS`] are
-    /// spent (the issuer then refuses to issue rather than reuse one).
+    /// Takes a free index, each as likely as the others, or `None` once all
+    /// [`STATUS_LIST_BITS`] are taken (the issuer then refuses to issue).
     pub fn allocate(&mut self) -> Option<usize> {
-        if let Some(index) = self.free.pop_first() {
-            return Some(index);
+        let free = STATUS_LIST_BITS - self.taken_count;
+        let mut nth = (free > 0).then(|| rand::thread_rng().gen_range(0..free))?;
+        for (i, word) in self.taken.iter().enumerate() {
+            let free_here = word.count_zeros() as usize;
+            if nth < free_here {
+                let bit = (0..64).filter(|bit| word >> bit & 1 == 0).nth(nth)?;
+                let index = i * 64 + bit;
+                self.take(index);
+                return Some(index);
+            }
+            nth -= free_here;
         }
-        (self.next_index < STATUS_LIST_BITS).then(|| {
-            self.next_index += 1;
-            self.next_index - 1
-        })
+        None
     }
 
-    /// Returns an index whose credential was never issued (failed
-    /// delivery) to the free list.
+    /// Takes `index`, unless it is taken or outside the list.
+    fn take(&mut self, index: usize) -> bool {
+        let Some(word) = self.taken.get_mut(index / 64) else {
+            return false;
+        };
+        let is_free = *word >> (index % 64) & 1 == 0;
+        if is_free {
+            *word |= 1 << (index % 64);
+            self.taken_count += 1;
+        }
+        is_free
+    }
+
+    /// How many indexes are taken.
+    pub fn taken(&self) -> usize {
+        self.taken_count
+    }
+
+    /// Frees `index`, whose credential no longer has a record.
     pub fn release(&mut self, index: usize) {
-        if index < self.next_index && !self.is_set(index) {
-            self.free.insert(index);
+        let word = &mut self.taken[index / 64];
+        if *word >> (index % 64) & 1 == 1 {
+            *word &= !(1 << (index % 64));
+            self.taken_count -= 1;
+        }
+        if self.is_set(index) {
+            self.bits[index / 8] &= !(0x80u8 >> (index % 8));
+            self.cached.clear();
         }
     }
 
     pub fn set(&mut self, index: usize) {
-        let mask = 0x80u8 >> (index % 8);
-        if self.bits[index / 8] & mask == 0 {
-            self.bits[index / 8] |= mask;
+        if !self.is_set(index) {
+            self.bits[index / 8] |= 0x80u8 >> (index % 8);
             self.cached.clear();
         }
     }
@@ -650,9 +802,8 @@ impl StatusList {
     }
 }
 
-/// Issued-credential records plus the status list their indexes live in.
-/// Records are never evicted: one exists per allocated index, so the list's
-/// own size bounds them.
+/// Issued-credential records plus the status list their indexes live in,
+/// which is not saved: it follows from them.
 #[derive(Default)]
 pub struct IssuedCredentials {
     records: HashMap<String, IssuedCredential>,
@@ -661,9 +812,46 @@ pub struct IssuedCredentials {
 }
 
 impl IssuedCredentials {
+    pub fn load(records: &Records) -> Result<Self, StoreError> {
+        let mut issued = Self::default();
+        for (id, credential) in records.load::<IssuedCredential>(Table::Credentials)? {
+            let index = credential.status_list_index;
+            if !issued.status_list.take(index) {
+                return Err(StoreError(format!(
+                    "credential '{id}': its status list index {index} is not free"
+                )));
+            }
+            if credential.status == CredentialRecordStatus::Revoked {
+                issued.status_list.set(index);
+            }
+            issued.insert(credential);
+        }
+        Ok(issued)
+    }
+
+    /// Adds a credential, already saved, whose index was allocated.
     pub fn insert(&mut self, record: IssuedCredential) {
         self.order.push_back(record.id.clone());
         self.records.insert(record.id.clone(), record);
+    }
+
+    /// Replaces a record, already saved.
+    pub fn replace(&mut self, record: IssuedCredential) {
+        self.records.insert(record.id.clone(), record);
+    }
+
+    /// Forgets `ids`, already deleted from the saved state, and frees their
+    /// indexes.
+    pub fn remove(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            if let Some(record) = self.records.remove(id) {
+                self.status_list.release(record.status_list_index);
+            }
+        }
+        self.order.retain(|id| self.records.contains_key(id));
     }
 
     pub fn get(&self, id: &str) -> Option<&IssuedCredential> {
@@ -675,13 +863,21 @@ impl IssuedCredentials {
     }
 
     /// Marks `id` revoked and sets its status-list bit. Idempotent.
-    pub fn revoke(&mut self, id: &str) -> Option<IssuedCredential> {
-        let record = self.records.get_mut(id)?;
-        record.status = CredentialRecordStatus::Revoked;
-        let index = record.status_list_index;
-        let snapshot = record.clone();
-        self.status_list.set(index);
-        Some(snapshot)
+    pub fn revoke(&mut self, id: &str, records: &Records) -> Result<IssuedCredential, IssuerError> {
+        let record = self
+            .records
+            .get_mut(id)
+            .ok_or_else(|| IssuerError::NotFound(format!("no issued credential '{id}'")))?;
+        if record.status != CredentialRecordStatus::Revoked {
+            let revoked = IssuedCredential {
+                status: CredentialRecordStatus::Revoked,
+                ..record.clone()
+            };
+            records.save(Changes::default().credential(&revoked))?;
+            *record = revoked;
+            self.status_list.set(record.status_list_index);
+        }
+        Ok(record.clone())
     }
 }
 
@@ -836,27 +1032,32 @@ mod tests {
     }
 
     #[test]
-    fn status_list_allocation_stops_at_capacity() {
-        let mut list = StatusList {
-            next_index: STATUS_LIST_BITS - 1,
-            ..Default::default()
-        };
-        assert_eq!(list.allocate(), Some(STATUS_LIST_BITS - 1));
+    fn every_index_is_allocated_once_then_none() {
+        let mut list = StatusList::default();
+        let mut indexes: Vec<_> = std::iter::from_fn(|| list.allocate()).collect();
+        assert!(
+            !indexes.is_sorted(),
+            "they must not say the order of issuance"
+        );
+        indexes.sort_unstable();
+        assert!(indexes.into_iter().eq(0..STATUS_LIST_BITS));
+
+        list.set(70);
+        list.release(70);
+        assert!(!list.is_set(70), "the next credential is not revoked");
+        assert_eq!(list.taken(), STATUS_LIST_BITS - 1);
+        assert_eq!(list.allocate(), Some(70));
         assert_eq!(list.allocate(), None);
-        list.release(STATUS_LIST_BITS - 1);
-        assert_eq!(list.allocate(), Some(STATUS_LIST_BITS - 1));
     }
 
     #[test]
-    fn released_indexes_are_reused_lowest_first() {
+    fn an_index_is_taken_once_and_inside_the_list() {
         let mut list = StatusList::default();
-        let indexes: Vec<_> = (0..4).map(|_| list.allocate().unwrap()).collect();
-        assert_eq!(indexes, [0, 1, 2, 3]);
-        list.release(2);
-        list.release(1);
-        assert_eq!(list.allocate(), Some(1));
-        assert_eq!(list.allocate(), Some(2));
-        assert_eq!(list.allocate(), Some(4));
+        assert!(list.take(STATUS_LIST_BITS - 1));
+        assert!(!list.take(STATUS_LIST_BITS - 1));
+        assert!(!list.take(STATUS_LIST_BITS));
+        list.release(5);
+        assert_eq!(list.taken(), 1);
     }
 
     #[test]

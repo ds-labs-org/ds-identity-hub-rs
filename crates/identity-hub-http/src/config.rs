@@ -12,6 +12,9 @@ use crate::issuer_config::IssuerConfig;
 pub const DEFAULT_ADMIN_BIND: &str = "127.0.0.1:8182";
 /// Default `--participant-context-id`.
 pub const DEFAULT_PARTICIPANT_CONTEXT_ID: &str = "issuer";
+/// Default `--credential-retention-days`.
+pub const DEFAULT_CREDENTIAL_RETENTION_DAYS: u64 = 7;
+pub const SECS_PER_DAY: u64 = 24 * 3600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -191,6 +194,9 @@ pub struct Config {
     pub holder_approval: HolderApproval,
     /// The credentials the Issuer Service issues (`--issuer-config`).
     pub issuer: IssuerConfig,
+    /// How long after a credential expires its record is deleted
+    /// (`--credential-retention-days`).
+    pub credential_retention_secs: u64,
 }
 
 impl Config {
@@ -233,6 +239,7 @@ impl Config {
             participant_context_id: DEFAULT_PARTICIPANT_CONTEXT_ID.to_string(),
             holder_approval: HolderApproval::Auto,
             issuer: IssuerConfig::default(),
+            credential_retention_secs: DEFAULT_CREDENTIAL_RETENTION_DAYS * SECS_PER_DAY,
         }
     }
 

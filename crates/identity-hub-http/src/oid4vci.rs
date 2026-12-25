@@ -70,7 +70,8 @@ use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::constant_time_eq;
 
 use crate::config::{Config, HolderApproval, Mode};
-use crate::handlers::mint_credential;
+use crate::handlers::{mint_credential, refusal};
+use crate::issuer::IssuerError;
 use crate::issuer::{
     self, CredentialRecordStatus, Holder, HolderStatus, IssuanceProcess, ProcessState,
 };
@@ -748,8 +749,11 @@ fn record_and_mint(
     holder_did: &str,
 ) -> Result<String, (StatusCode, &'static str)> {
     let now = now_secs();
+    // Locked until the credential is recorded (lock order: holders -> requests
+    // -> issued, see `crate::issuer`), so that a rejection comes either before,
+    // or after and finds the credential to revoke.
+    let mut holders = state.holders.lock().expect("holders lock poisoned");
     let (holder_id, subject) = {
-        let mut holders = state.holders.lock().expect("holders lock poisoned");
         let holder = match holders.by_did(holder_did) {
             Some(holder) if holder.status == HolderStatus::Rejected => {
                 return Err((
@@ -771,11 +775,11 @@ fn record_and_mint(
                     status,
                     created_at: now,
                 };
-                match holders.insert(holder) {
+                match holders.insert(holder, &state.records) {
                     Ok(holder) => holder,
                     Err(err) => {
-                        tracing::warn!(?err, "refusing OID4VCI issuance: holder registry full");
-                        return Err((StatusCode::SERVICE_UNAVAILABLE, "holder registry is full"));
+                        tracing::warn!(%err, "refusing OID4VCI issuance");
+                        return Err(refusal(&err, "holder registry is full"));
                     }
                 }
             }
@@ -792,69 +796,54 @@ fn record_and_mint(
             })?;
         (holder.holder_id, subject)
     };
-    let Some(index) = state
-        .issued
-        .lock()
-        .expect("issued lock poisoned")
-        .status_list
-        .allocate()
-    else {
+    let mut requests = state.requests.lock().expect("requests lock poisoned");
+    let mut issued = state.issued.lock().expect("issued lock poisoned");
+    let process = IssuanceProcess {
+        id: Uuid::new_v4().to_string(),
+        state: ProcessState::Delivered,
+        holder_id: holder_id.clone(),
+        holder_did: holder_did.to_string(),
+        holder_pid: OID4VCI_HOLDER_PID.to_string(),
+        credential_definitions: vec![definition.id.clone()],
+        error_detail: None,
+        created_at: now,
+        state_timestamp: now,
+        delivery_bearer: None,
+        delivery_started: true,
+    };
+    let in_flight = "too many credential requests in flight";
+    let (evicted, changes) = requests
+        .insertion(&process)
+        .map_err(|err| refusal(&err, in_flight))?;
+    let Some(index) = issued.status_list.allocate() else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "the revocation status list is exhausted",
         ));
     };
-    let process_id = Uuid::new_v4().to_string();
-    let inserted = state
-        .requests
-        .lock()
-        .expect("requests lock poisoned")
-        .insert(
-            process_id.clone(),
-            IssuanceProcess {
-                id: process_id.clone(),
-                state: ProcessState::Delivered,
-                holder_id: holder_id.clone(),
-                holder_did: holder_did.to_string(),
-                holder_pid: OID4VCI_HOLDER_PID.to_string(),
-                credential_definitions: vec![definition.id.clone()],
-                error_detail: None,
-                created_at: now,
-                state_timestamp: now,
-                delivery_bearer: None,
-                delivery_started: true,
-            },
-        );
-    if inserted.is_err() {
-        state
-            .issued
-            .lock()
-            .expect("issued lock poisoned")
-            .status_list
-            .release(index);
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many credential requests in flight",
-        ));
-    }
     let minted = mint_credential(state, definition, holder_did, subject, index);
-    state
-        .issued
-        .lock()
-        .expect("issued lock poisoned")
-        .insert(issuer::IssuedCredential {
-            id: minted.id,
-            credential_type: definition.credential_type.clone(),
-            credential_definition_id: definition.id.clone(),
-            holder_id,
-            holder_did: holder_did.to_string(),
-            issuance_process_id: process_id,
-            format: definition.format,
-            issued_at: minted.issued_at,
-            expires_at: minted.expires_at,
-            status: CredentialRecordStatus::Active,
-            status_list_index: index,
-        });
+    let credential = issuer::IssuedCredential {
+        id: minted.id,
+        credential_type: definition.credential_type.clone(),
+        credential_definition_id: definition.id.clone(),
+        holder_id,
+        holder_did: holder_did.to_string(),
+        issuance_process_id: process.id.clone(),
+        format: definition.format,
+        issued_at: minted.issued_at,
+        expires_at: minted.expires_at,
+        status: CredentialRecordStatus::Active,
+        status_list_index: index,
+        // It is the answer to the holder's own request.
+        delivery_confirmed: true,
+    };
+    if let Err(err) = state.records.save(changes.credential(&credential)) {
+        issued.status_list.release(index);
+        return Err(refusal(&IssuerError::from(err), in_flight));
+    }
+    requests.remove(&evicted);
+    requests.push(process);
+    issued.insert(credential);
     Ok(minted.jws)
 }
 

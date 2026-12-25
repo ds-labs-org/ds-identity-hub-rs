@@ -717,7 +717,7 @@ including the first (wrong) fixes tried along the way).
     when each hop passes the same `check_url`
     (`state::redirect_policy`, at most 10 hops); `reqwest`'s default
     policy would follow a `302` from an allow-listed host to any host
-    (2026-11-01 audit, M1).
+    (2026-11-01 audit, M1). The delivery of a credential follows none.
   - **Where the allow-list comes from — a single source of truth.**
     `AppState::new` (`src/state.rs`) builds the one `OutboundPolicy` this
     process ever consults, from exactly: the host part of `config.did_host`
@@ -1148,7 +1148,7 @@ including the first (wrong) fixes tried along the way).
   asserts the off-switch reaches `insecure_http == false` /
   `scheme() == "https"` / an `https://`-prefixed `base_url()` for both
   subcommands, and that the bare-invocation default is unchanged for both.
-- **The Issuer Service's credential catalog is in memory and only partly
+- **The Issuer Service's credential catalog is only partly
   evaluated** (2026-10-14; previously one hardcoded `CredentialObject`).
   Definitions come from `--issuer-config` and are editable on the Issuer
   Admin API. Since 2026-12-24 `attestations` and `mappings` fill the
@@ -1161,7 +1161,7 @@ including the first (wrong) fixes tried along the way).
   can fill in a pending holder's properties before approving it. See "Issuer
   Admin API".
 - **Keys are generated fresh on every process start** unless the hub runs
-  with a key vault (`vault-oxnative` feature, see "Persistent identity
+  with a vault (`--vault-path`, see "Persistent identity
   keys"). Without one, nothing signed before a restart verifies after it.
 
 ## Persistent identity keys
@@ -1171,8 +1171,8 @@ including the first (wrong) fixes tried along the way).
 `load_or_create(did)`. Two implementations:
 
 - `EphemeralKeys` (default): a new key each time, never stored.
-- `identity-hub-vault-oxnative`, behind the `vault-oxnative` feature: one
-  record per DID in an encrypted
+- `identity-hub-vault-oxnative`, behind the `vault-oxnative` feature (on by
+  default since 2026-12-25): one record per DID in an encrypted
   [oxnative](https://github.com/ds-labs-org/oxnative) column family.
 
 Decisions:
@@ -1191,13 +1191,96 @@ Decisions:
   process (OpenBao Transit, an HSM) would need a signing interface instead
   of `load_or_create`; it is not implemented.
 
-Not covered: key rotation (one key per DID, `#dsp-key`), several DIDs per
-hub (the store is ready for it, the HTTP surface isn't), and **the issuer's
-other state**. Definitions, holders, issued-credential records and the
-revocation list are still in memory. With persistent keys, credentials issued
-before a restart keep verifying while the revocation list starts empty, so a
-revoked credential is valid again until it expires. The issuer service logs a
-warning about it at startup.
+Not covered: key rotation (one key per DID, `#dsp-key`), and several DIDs per
+hub (the vault is ready for it, the HTTP surface isn't).
+
+## Persistent issuer state
+
+**2026-12-25.** With a vault, an Issuer Service also keeps its state: changes
+to the credential definitions, holders, issuance processes and
+issued-credential records. The revocation list isn't saved, it follows from
+the records. Before, a restart made revoked credentials valid again, left
+earlier ones impossible to revoke, and gave their list indexes to others.
+
+`identity_hub_core::records` has the interface: a `Vault` is a `KeyStore` that
+also gives the `RecordStore` of a DID. All records are read once, at startup,
+before anything is served; the hub then works in memory (`identity-hub-http`'s
+`persistence.rs`). So starting takes longer the more records there are.
+
+Decisions:
+
+- **Saved before it counts.** A change is on disk (`fsync`) before it is made
+  in memory, answered, or sent. One that can't be saved is refused with a `500`
+  and not made. It is saved under the lock of what it changes, so writers
+  wait for each other's disk writes.
+- **After one failed write, every later one is refused until a restart**: what
+  reached the disk is then unknown, and only reading it again tells. Reading,
+  and serving the revocation list, go on.
+- **Fail closed.** A record that can't be read stops the hub at startup, as
+  does one in a format this build lacks (VC 1.1 without the `vc11` feature).
+  A full disk doesn't: what a start has to save, that a delivery was
+  interrupted, the next one finds again.
+- **A credential is recorded before it is sent**, with `deliveryConfirmed:
+  false`, so it can be revoked whatever happens next. The record is deleted
+  only if the credential was not sent: no connection. After a timeout, a lost
+  connection or any answer but a 2xx, or if the hub stops meanwhile, it stays
+  and the process ends `ERRORED`, saying so: a holder can store a credential
+  and still answer `403` or `500`. A redirect isn't followed, and counts as such
+  an answer. (Before, all these left a credential that could not be revoked.)
+- **After a restart**, requests awaiting approval still wait, and an approved
+  delivery that had sent nothing starts again. The holder's access token
+  for the delivery is saved with the process, encrypted, until it ends; it may
+  have expired since (see "Stale token on manual approval").
+- **Configuration and admin API.** Only definitions changed, added or deleted
+  on the admin API are saved. They win over `--issuer-config`, with a
+  warning at startup; the others follow the file.
+- **Records are deleted 7 days after the credential expires**
+  (`--credential-retention-days`, at least 1), at startup and every hour. The index
+  is then free, which bounds what the list can hold: with 7 days and
+  credentials of one hour, some 18,700 issued a day. Processes that ended as
+  long ago go too, unless a credential still refers to them. Holders stay: they
+  are decisions.
+- **One column family for keys and records.** oxnative fixes the set of
+  encrypted column families when a vault is created, so another one would lock
+  out existing vaults. Record keys are in clear, so they are sequence numbers;
+  the ids are in the encrypted part.
+
+Limits:
+
+- **Restoring a backup undoes the revocations made since**, and frees the
+  indexes given since. The vault can't detect it. Take a backup after each
+  revocation, or revoke again after restoring.
+- **A clock far ahead deletes records too early**, by more than the retention
+  past a credential's expiry. Once the clock is right again, a revoked one is
+  valid again and can't be revoked. Keep the clock synchronized.
+- OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
+  at most, and an offer not yet redeemed has to be made again. Nor is
+  the cache of `jti` values already seen.
+- In Credential Service mode, only the keys are saved.
+- The records of a DID follow its `--did-host`: under another host, the
+  hub starts with an empty state (and credentials issued before point to the
+  former one for their revocation list).
+
+### Proposed: the status of one credential
+
+Not implemented. Indexes are random, so nobody can tell from the list which
+credential a bit is about, and a verifier has to download it all (some
+KB compressed) for one bit. A holder, or a verifier that accepts being seen,
+could send the credential instead:
+
+`POST /credentials/status`, with the credential (`application/vc+jwt`) as body.
+The hub checks that it signed it, finds its record by `id`, compares the
+index, and answers a short-lived JWT: `active`, `revoked`, or `unknown` when the
+record was deleted.
+
+- **Having the credential is the authorization**: an id or an index alone gets
+  nothing, so the list can't be explored this way.
+- **It tells the issuer who checks what, and when**, which status lists are
+  made to avoid. So it stays an addition: credentials keep naming the
+  list, and a verifier uses this only by choice.
+- To settle: whether to require a DCP token from the caller, rate limits, and
+  whether an operator needs it (the admin API already finds a record by
+  `statusListIndex`, with a `filterExpression`).
 
 ## Trusted issuers registry
 
@@ -1398,9 +1481,9 @@ What is real:
   `DELIVERED` when the holder's Storage API accepts the `CredentialMessage`,
   `ERRORED` (with `errorDetail`) on any failure. DCP `GET /requests/{id}`
   maps them onto RECEIVED/ISSUED/REJECTED.
-- **Issued credentials and revocation.** Each successfully delivered VC
-  gets a record and a sequential, never-reused index in a 131072-bit
-  list; the VC carries the matching entry. The one list is served in both
+- **Issued credentials and revocation.** Each VC gets a record, before it is
+  sent, and a random index in a 131072-bit list, its own for as long as it has
+  a record; the VC carries the matching entry. The one list is served in both
   shapes on the public API, as a JWT signed with the issuer key:
   `GET /statuslist/bitstring` (a `BitstringStatusListCredential`, valid 24 h,
   signed again after 12 h) for VC 2.0 and `GET /statuslist/revocation` (a
@@ -1417,13 +1500,17 @@ Bounded like everything else reachable from outside:
   silently drop an operator's work item. The cost of refusal is a **DoS
   lever**: whoever controls 4096 DIDs (cheap - one web server can host any
   number of `did:web` paths) fills the registry, after which every
-  *new* DID gets `503` until an operator deletes records - which the
-  contract has no endpoint for yet, so in practice until restart.
+  *new* DID gets `503`. **Known limit:** holders can't be deleted yet (the
+  contract has no endpoint for it). Without a vault a restart empties the
+  registry; with one it doesn't, so a full registry stays full, and the data
+  about a holder (its DID, name and properties) can't be erased.
   Existing holders are unaffected. A real deployment would need holder
   deletion/expiry of never-approved pending records, or rate limiting in
   the gateway in front of the public API.
 - **Credential Requests: at most 16 distinct ids**
-  (`MAX_REQUEST_CREDENTIALS`, after deduplication), else `400`.
+  (`MAX_REQUEST_CREDENTIALS`, after deduplication), a `holderPid` of 256 bytes
+  (`MAX_HOLDER_PID_BYTES`) and an access token of 16 KiB
+  (`MAX_ACCESS_TOKEN_BYTES`), else `400`: the last two are saved.
 - **Issuance processes.** The request table (`MAX_TRACKED_REQUESTS`)
   evicts only terminal (DELIVERED/ERRORED/REJECTED) records, oldest first.
   SUBMITTED processes wait on an operator and are never evicted by other
@@ -1432,33 +1519,29 @@ Bounded like everything else reachable from outside:
   (`MAX_PENDING_PROCESSES`) - over which a new request is `503`. APPROVED
   processes are in flight and are not evicted either; if the table is ever
   full of non-terminal records, a new request is `503`.
-- **Status list indexes** are reused when a delivery fails (lowest free
-  index first), so a holder whose Storage API always fails cannot exhaust
-  the list; a bit is only set by revoking an issued-credential record, so
-  an index that never got a record is safe to hand out again. Once all
-  131072 are held by issued credentials, deliveries fail `ERRORED`.
+- **Status list indexes** are freed when a credential could not be sent, and
+  some time after it expired (see "Persistent issuer state"). A holder whose
+  Storage API always fails does hold indexes until then, like one that answers
+  `200`: failing gains it nothing. Once all 131072 are taken, deliveries fail
+  `ERRORED`.
 - Definitions at `MAX_CREDENTIAL_DEFINITIONS` (256), query pages at 500,
   filters at 16 criteria.
 
 Simplified or not implemented:
 
-- **In memory only.** Changes to the configured definitions, holders
-  (with the properties their credentials are filled from), processes,
-  issued-credential records and the status list are lost on restart. With
-  a key vault, previously issued VCs still verify after it, revoked ones
-  included (see "Persistent identity keys").
+- **In memory only without a vault.** Changes to the configured definitions,
+  holders (with the properties their credentials are filled from), processes,
+  issued-credential records and the status list are then lost on restart, and
+  so are the keys that signed the credentials. See "Persistent issuer state".
 - **Single tenant.** One participant context; there is no participant
   CRUD, only `GET /v1alpha/participants/{pc}`.
 - **Suspend/resume are not implemented** (not routed); revocation is the
   only status change, and it is permanent.
 - **Definitions are partly evaluated** - see the catalog entry in "What's
   simplified or stubbed".
-- **Status-list indexes are allocated sequentially** (reusing indexes of
-  failed deliveries first), which leaks issuance order to anyone who can
-  read the list; StatusList2021 recommends random allocation. If a holder's
-  Storage API answered non-2xx but kept the VC anyway, that VC's index may
-  later go to another credential; revoking that one would also make the
-  kept copy read as revoked, which fails safe.
+- **An index is given again** only after its credential could not be sent, or
+  after its record was deleted, some time after it expired. So no two valid
+  credentials share one, whatever a holder answered.
 - **OID4VCI issuance skips holder approval, by design.** The operator's
   pre-authorized offer is the approval for that redemption (decided
   2026-10-17). Since the 2026-10-16 audit (E1) the credential still carries
@@ -1471,13 +1554,17 @@ Simplified or not implemented:
   request (DCP step 7). Those tokens are short-lived (typically 5 minutes),
   and an operator may approve hours later, so a holder that checks the
   forwarded token will refuse the delivery and the process ends `ERRORED`
-  (its status-list index is released). The holder then has to send a new
+  (the credential keeps its record: the hub can't tell a refusal from a
+  failure after storing it). The holder then has to send a new
   Credential Request, which, now that it is approved, is delivered at once.
   Approval does not, and cannot, refresh the holder's token.
 - **Rejecting a holder** moves its SUBMITTED processes to `REJECTED`, and
   also any APPROVED process whose delivery task has not started yet
-  (queued on the delivery semaphore); a delivery already in progress is
-  allowed to finish, and its credential can be revoked afterwards.
+  (queued on the delivery semaphore). A delivery that has started checks the
+  holder again as it records the credential, just before sending it: if the
+  holder was rejected by then, also before a restart, nothing is sent and the
+  process ends `ERRORED`. A rejection after that finds the credential on
+  record, to be revoked. OID4VCI checks and records in one step too.
 
 ## What's out of scope for this bootstrap
 
@@ -1791,6 +1878,7 @@ ds-identity-hub-rs/
         issuer.rs           Issuer governance state: credential catalog,
                             holder registry, issuance-process/issued-
                             credential records, status list, QuerySpec.
+        persistence.rs      Saves the issuer's state in the vault.
         admin.rs            Issuer Admin API router (separate listener).
         main.rs             CLI: `identity-hub credential-service|issuer-service`;
                             also runs the one-off Contreforts round-trip
@@ -1804,6 +1892,9 @@ ds-identity-hub-rs/
         issuer_admin_api.rs      Issuer Admin API contract, approval flow,
                                   StatusList2021 revocation (real HTTP, no
                                   Docker/TCK needed).
+        persistent_issuer_state.rs
+                                  The issuer's state across restarts, crashes
+                                  and failed writes.
         dcp.tck.properties       TCK config, copied into the container.
         storage_offer_auth.rs    Storage/Offer API authorization rejection
                                   cases (real HTTP, no Docker/TCK needed).

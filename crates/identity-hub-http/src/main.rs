@@ -1,13 +1,15 @@
 use std::net::SocketAddr;
 
 use clap::{Parser, Subcommand};
-use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::keys::EphemeralKeys;
+use identity_hub_core::records::Vault;
 use identity_hub_core::scope::DEFAULT_SCOPE_PATTERN;
 use identity_hub_http::config::{
-    DEFAULT_ADMIN_BIND, DEFAULT_PARTICIPANT_CONTEXT_ID, HolderApproval, Mode,
+    DEFAULT_ADMIN_BIND, DEFAULT_CREDENTIAL_RETENTION_DAYS, DEFAULT_PARTICIPANT_CONTEXT_ID,
+    HolderApproval, Mode, SECS_PER_DAY,
 };
 use identity_hub_http::issuer_config::IssuerConfig;
-use identity_hub_http::{Config, build_admin, build_with_keys, serve};
+use identity_hub_http::{Config, build_admin, build_with_vault, start_issuer};
 
 /// ds-identity-hub-rs: a from-scratch Rust DCP Identity Hub bootstrap. Boots
 /// as either a Credential Service (Verifiable Presentation Protocol +
@@ -153,17 +155,27 @@ struct CommonArgs {
     /// MembershipCredential.
     #[arg(long, env = "IDENTITY_HUB_ISSUER_CONFIG")]
     issuer_config: Option<std::path::PathBuf>,
+    /// How many days after a credential expires to delete its record, which
+    /// frees its place in the revocation list (issuer-service only). At least
+    /// 1: a verifier may have a late clock, or a list cached for a day.
+    #[arg(
+        long,
+        env = "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS",
+        default_value_t = DEFAULT_CREDENTIAL_RETENTION_DAYS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    credential_retention_days: u64,
     #[cfg(feature = "vault-oxnative")]
     #[command(flatten)]
     vault: VaultArgs,
 }
 
-/// Where the identity keys are kept across restarts. Without these flags the
-/// keys are new at each start.
+/// Where the identity keys and the issuer's state are kept across restarts.
+/// Without these flags both are new at each start.
 #[cfg(feature = "vault-oxnative")]
 #[derive(Debug, Clone, clap::Args)]
 struct VaultArgs {
-    /// Directory of the encrypted key vault, created on first use. One
+    /// Directory of the encrypted vault, created on first use. One
     /// running hub per vault.
     #[arg(long, env = "IDENTITY_HUB_VAULT_PATH", requires = "vault_key_file")]
     vault_path: Option<std::path::PathBuf>,
@@ -175,7 +187,7 @@ struct VaultArgs {
 
 #[cfg(feature = "vault-oxnative")]
 impl VaultArgs {
-    fn open(&self) -> Result<Option<Box<dyn KeyStore>>, KeyStoreError> {
+    fn open(&self) -> Result<Option<Box<dyn Vault>>, identity_hub_core::keys::KeyStoreError> {
         let (Some(path), Some(key_file)) = (&self.vault_path, &self.vault_key_file) else {
             return Ok(None);
         };
@@ -184,10 +196,10 @@ impl VaultArgs {
     }
 }
 
-/// Stops the process: a hub that can't read its keys must not start with
-/// others.
-fn exit_on_key_error(err: KeyStoreError) -> ! {
-    tracing::error!(error = %err, "cannot load the identity keys");
+/// Stops the process: a hub that can't read its keys or its state must not
+/// start with others.
+fn exit_on_vault_error(err: impl std::fmt::Display) -> ! {
+    tracing::error!(error = %err, "cannot load the vault");
     std::process::exit(1);
 }
 
@@ -245,6 +257,7 @@ impl CommonArgs {
             participant_context_id: self.participant_context_id,
             holder_approval: self.holder_approval,
             issuer,
+            credential_retention_secs: self.credential_retention_days.saturating_mul(SECS_PER_DAY),
         }
     }
 }
@@ -261,10 +274,10 @@ async fn main() {
     #[cfg(feature = "vault-oxnative")]
     let vault = {
         let (CliMode::CredentialService(args) | CliMode::IssuerService(args)) = &cli.mode;
-        args.vault.open().unwrap_or_else(|e| exit_on_key_error(e))
+        args.vault.open().unwrap_or_else(|e| exit_on_vault_error(e))
     };
     #[cfg(not(feature = "vault-oxnative"))]
-    let vault: Option<Box<dyn KeyStore>> = None;
+    let vault: Option<Box<dyn Vault>> = None;
     let config = match cli.mode {
         CliMode::CredentialService(args) => args.into_config(Mode::CredentialService),
         CliMode::IssuerService(args) => args.into_config(Mode::IssuerService),
@@ -311,18 +324,14 @@ async fn main() {
 
     if vault.is_none() {
         tracing::warn!(
-            "no key vault configured: the identity keys are new at each start, and what this \
-             process signs stops verifying after a restart"
-        );
-    } else if config.mode == Mode::IssuerService {
-        tracing::warn!(
-            "only the keys are kept across restarts: the revocation list is not, so a credential \
-             revoked before a restart verifies as valid again until it expires"
+            "no vault configured: the identity keys and the issuer's state (holders, credential \
+             records, revocation list) are new at each start, and what this process signs stops \
+             verifying after a restart"
         );
     }
-    let keys = vault.as_deref().unwrap_or(&EphemeralKeys);
+    let vault = vault.as_deref().unwrap_or(&EphemeralKeys);
     let (state, router) =
-        build_with_keys(config.clone(), keys).unwrap_or_else(|e| exit_on_key_error(e));
+        build_with_vault(config.clone(), vault).unwrap_or_else(|e| exit_on_vault_error(e));
 
     // Proves the Contreforts round trip at startup, mirroring
     // ds-sql-dps-rs's dataplane/src/lib.rs::build(): the same graph this
@@ -380,12 +389,21 @@ async fn main() {
         None => None,
     };
 
+    let listener = match tokio::net::TcpListener::bind(config.bind_addr).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            tracing::error!(error = %err, bind = %config.bind_addr, "cannot bind the public API");
+            std::process::exit(1);
+        }
+    };
+    start_issuer(&state);
+    let public = async { axum::serve(listener, router).await };
     let result = match admin {
         Some(admin) => tokio::select! {
-            result = serve(&config, router) => result,
+            result = public => result,
             joined = admin => joined.unwrap_or_else(|e| Err(std::io::Error::other(e))),
         },
-        None => serve(&config, router).await,
+        None => public.await,
     };
     if let Err(err) = result {
         tracing::error!(error = %err, "server exited with an error");
@@ -763,6 +781,25 @@ mod oid4vci_flag_tests {
             let parsed = Cli::try_parse_from(argv).is_ok();
             assert_eq!(parsed, cfg!(feature = "oid4vci"), "{flag:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod credential_retention_tests {
+    use super::*;
+
+    fn days(extra: &[&str]) -> Option<u64> {
+        let argv = ["identity-hub", "issuer-service", "--sts-client-secret", "s"];
+        let cli = Cli::try_parse_from(argv.iter().chain(extra)).ok()?;
+        let (CliMode::IssuerService(args) | CliMode::CredentialService(args)) = cli.mode;
+        Some(args.credential_retention_days)
+    }
+
+    #[test]
+    fn it_is_a_week_unless_set_and_never_nothing() {
+        assert_eq!(days(&[]), Some(7));
+        assert_eq!(days(&["--credential-retention-days", "1"]), Some(1));
+        assert_eq!(days(&["--credential-retention-days", "0"]), None);
     }
 }
 

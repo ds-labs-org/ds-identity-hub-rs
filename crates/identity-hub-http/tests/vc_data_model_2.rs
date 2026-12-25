@@ -253,13 +253,17 @@ async fn a_vc_2_0_credential_is_issued_stored_and_presented() {
         assert!(vc.get(only_vc_1_1).is_none(), "{only_vc_1_1}");
     }
     let list = format!("{}/statuslist/bitstring", issuer.base);
+    let index = {
+        let issued = issuer.state.issued.lock().unwrap();
+        issued.all().next().unwrap().status_list_index
+    };
     assert_eq!(
         vc["credentialStatus"],
         json!({
-            "id": format!("{list}#0"),
+            "id": format!("{list}#{index}"),
             "type": "BitstringStatusListEntry",
             "statusPurpose": "revocation",
-            "statusListIndex": "0",
+            "statusListIndex": index.to_string(),
             "statusListCredential": list,
         })
     );
@@ -320,7 +324,11 @@ async fn revoking_a_vc_2_0_credential_sets_its_bit_in_the_bitstring_status_list(
             .collect::<Vec<_>>()
     };
     assert_eq!(set_bits().await, Vec::<usize>::new());
-    issuer.state.issued.lock().unwrap().revoke(&record.id);
+    let revoked = {
+        let mut issued = issuer.state.issued.lock().unwrap();
+        issued.revoke(&record.id, &issuer.state.records)
+    };
+    revoked.unwrap();
     assert_eq!(set_bits().await, [record.status_list_index]);
 }
 

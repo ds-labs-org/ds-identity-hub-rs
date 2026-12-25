@@ -1,35 +1,51 @@
-//! Identity keys kept across restarts, encrypted at rest in an
-//! [oxnative](https://github.com/ds-labs-org/oxnative) vault.
+//! Identity keys and service state kept across restarts, encrypted at rest in
+//! an [oxnative](https://github.com/ds-labs-org/oxnative) vault.
 //!
-//! One record per DID: the DID is the record key, in clear (it is public),
-//! and the P-256 private key is the value, sealed with XChaCha20-Poly1305
-//! under a 32-byte vault key read from a file.
+//! Values are sealed with XChaCha20-Poly1305 under a 32-byte vault key read
+//! from a file. Keys are in clear, so they only say what is public:
+//!
+//! | Key | Value |
+//! |---|---|
+//! | the DID | its P-256 private key |
+//! | `records`, the DID, the table, a sequence number | a record and its id |
+//!
+//! Both are in one column family, because oxnative fixes the set of encrypted
+//! ones when a vault is created: another would lock out existing vaults.
 //!
 //! ## What it protects
 //!
-//! The vault directory or a backup of it, without the key file: the private
-//! keys can't be read, and an altered record is refused. **Keep the key file
+//! The vault directory or a backup of it, without the key file: the values
+//! can't be read, and an altered one is refused. **Keep the key file
 //! out of the vault's backups.** It doesn't protect against whoever can read
 //! this process's memory, or both the directory and the key file. An older
-//! copy of the directory opens normally (oxnative has no replay protection).
+//! copy of the directory opens normally, and a deleted record isn't noticed
+//! (oxnative has no replay protection): **restoring a backup undoes the
+//! revocations made since.**
 //!
 //! Losing the key file loses the identities: there is no recovery.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 
 use dcp_core::DcpKeyPair;
 use identity_hub_core::keys::{KeyStore, KeyStoreError, key_pair_from_secret};
+use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use oxnative::{ColumnFamily, ColumnFamilyDefinition, Db, DbOptions, VaultKey, VaultOptions};
 use zeroize::Zeroizing;
 
 const KEYS_CF: &str = "identity_keys";
 /// First byte of a record: a P-256 private scalar (32 bytes) follows.
 const P256_RECORD: u8 = 1;
+/// First bytes of the key of a service's record. No DID starts like this.
+const RECORDS: &[u8] = b"records\0";
+/// First byte of a service's record: the length of its id (4 bytes, big
+/// endian), the id and the record follow.
+const RECORD_V1: u8 = 1;
 
-/// A [`KeyStore`] in an encrypted directory. Only one process can have it
+/// A [`Vault`] in an encrypted directory. Only one process can have it
 /// open at a time.
 pub struct OxnativeVault {
     db: Db,
@@ -94,6 +110,165 @@ impl KeyStore for OxnativeVault {
         self.db.flush().map_err(error)?;
         Ok(key_pair)
     }
+}
+
+impl Vault for OxnativeVault {
+    fn records(&self, did: &str) -> Result<Box<dyn RecordStore>, StoreError> {
+        if did.contains('\0') {
+            return Err(StoreError(format!("not a DID: {did:?}")));
+        }
+        let store = OxnativeRecords {
+            db: self.db.clone(),
+            cf: self.keys.clone(),
+            prefix: [RECORDS, did.as_bytes(), b"\0"].concat(),
+            rows: Mutex::default(),
+        };
+        let mut rows = Rows::default();
+        for table in Table::ALL {
+            let mut records = Vec::new();
+            for row in store.read(table)? {
+                rows.next = rows.next.max(row.number + 1);
+                let id = row.id.clone();
+                if rows.numbers.insert((table, id), row.number).is_some() {
+                    return Err(StoreError(format!("{did}: two {table:?} have the same id")));
+                }
+                records.push((row.id, row.record));
+            }
+            rows.unread.insert(table, records);
+        }
+        *store.rows.lock().unwrap_or_else(PoisonError::into_inner) = rows;
+        Ok(Box::new(store))
+    }
+}
+
+/// The records of one service. Their numbers, which never say more than their
+/// order, stand for their ids in the clear part of the vault.
+struct OxnativeRecords {
+    db: Db,
+    cf: ColumnFamily,
+    prefix: Vec<u8>,
+    rows: Mutex<Rows>,
+}
+
+#[derive(Default)]
+struct Rows {
+    numbers: HashMap<(Table, String), u64>,
+    next: u64,
+    /// What `records` read, until it is loaded or something changes: a
+    /// startup reads each record once.
+    unread: HashMap<Table, Vec<(String, Vec<u8>)>>,
+    /// A commit failed: what is on disk is no longer known.
+    failed: bool,
+}
+
+struct Row {
+    number: u64,
+    id: String,
+    record: Vec<u8>,
+}
+
+impl OxnativeRecords {
+    fn table_prefix(&self, table: Table) -> Vec<u8> {
+        [&self.prefix[..], &[table as u8]].concat()
+    }
+
+    fn key(&self, table: Table, number: u64) -> Vec<u8> {
+        [&self.table_prefix(table)[..], &number.to_be_bytes()].concat()
+    }
+
+    /// The rows of `table`, by number.
+    fn read(&self, table: Table) -> Result<Vec<Row>, StoreError> {
+        let error = |e| StoreError(format!("{table:?}: {e}"));
+        let invalid = || StoreError(format!("{table:?}: unknown record format"));
+        let prefix = self.table_prefix(table);
+        let snapshot = self.db.snapshot();
+        let mut iter = snapshot.scan_prefix(&self.cf, &prefix);
+        let mut rows = Vec::new();
+        while let Some(key) = iter.key() {
+            let number = <[u8; 8]>::try_from(&key[prefix.len()..]).map_err(|_| invalid())?;
+            let value = snapshot.get(&self.cf, key).map_err(error)?;
+            let (id, record) = value.as_deref().and_then(decode).ok_or_else(invalid)?;
+            rows.push(Row {
+                number: u64::from_be_bytes(number),
+                id,
+                record,
+            });
+            iter.next();
+        }
+        iter.status().map_err(error)?;
+        Ok(rows)
+    }
+
+    fn write(&self, rows: &mut Rows, changes: &[Change]) -> Result<(), oxnative::KvError> {
+        let mut transaction = self.db.start_transaction()?;
+        for change in changes {
+            match change {
+                Change::Put { table, id, record } => {
+                    let number = *rows.numbers.entry((*table, id.clone())).or_insert_with(|| {
+                        rows.next += 1;
+                        rows.next - 1
+                    });
+                    transaction.insert(&self.cf, &self.key(*table, number), &encode(id, record));
+                }
+                Change::Delete { table, id } => {
+                    if let Some(number) = rows.numbers.remove(&(*table, id.clone())) {
+                        transaction.remove(&self.cf, &self.key(*table, number));
+                    }
+                }
+            }
+        }
+        transaction.commit()?;
+        self.db.flush()
+    }
+}
+
+impl RecordStore for OxnativeRecords {
+    fn load(&self, table: Table) -> Result<Vec<(String, Vec<u8>)>, StoreError> {
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(records) = rows.unread.remove(&table) {
+            return Ok(records);
+        }
+        drop(rows);
+        let rows = self.read(table)?;
+        Ok(rows.into_iter().map(|row| (row.id, row.record)).collect())
+    }
+
+    fn commit(&self, changes: &[Change]) -> Result<(), StoreError> {
+        let mut rows = self.rows.lock().unwrap_or_else(PoisonError::into_inner);
+        if rows.failed {
+            return Err(StoreError(
+                "an earlier change could not be saved: restart the hub".into(),
+            ));
+        }
+        // Until the end: a panic on the way counts as a failure.
+        rows.failed = true;
+        rows.unread.clear();
+        self.write(&mut rows, changes)
+            .map_err(|e| StoreError(e.to_string()))?;
+        rows.failed = false;
+        Ok(())
+    }
+}
+
+fn encode(id: &str, record: &[u8]) -> Vec<u8> {
+    let length = u32::try_from(id.len()).expect("an id is shorter than 4 GiB");
+    [
+        &[RECORD_V1],
+        &length.to_be_bytes()[..],
+        id.as_bytes(),
+        record,
+    ]
+    .concat()
+}
+
+fn decode(value: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (&RECORD_V1, rest) = value.split_first()? else {
+        return None;
+    };
+    let (length, rest) = rest.split_first_chunk::<4>()?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let (id, record) = rest.split_at_checked(length)?;
+    Some((String::from_utf8(id.to_vec()).ok()?, record.to_vec()))
 }
 
 fn read_key_file(path: &Path) -> Result<VaultKey, KeyStoreError> {

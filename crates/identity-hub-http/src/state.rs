@@ -3,14 +3,19 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use identity_hub_core::identity::ServiceIdentity;
-use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::keys::{EphemeralKeys, KeyStoreError};
+use identity_hub_core::records::{StoreError, Table, Vault};
 use identity_hub_core::scope::ScopeMatcher;
 use identity_hub_core::store::InMemoryCredentialStore;
 use identity_hub_core::sts::StsConfig;
 
 use crate::config::{Config, Mode};
-use crate::issuer::{DefinitionCatalog, HolderRegistry, IssuanceProcess, IssuedCredentials};
+use crate::issuer::{
+    DefinitionCatalog, HolderRegistry, IssuanceProcess, IssuedCredentials, IssuerError,
+    ProcessState, StoredProcess,
+};
 use crate::outbound::OutboundPolicy;
+use crate::persistence::{Changes, Records};
 #[cfg(feature = "trusted-issuers-registry")]
 use crate::registry_trust::RegistryTrust;
 
@@ -107,11 +112,6 @@ impl SeenJtiCache {
     }
 }
 
-/// [`RequestTable::insert`] found the table full of non-evictable
-/// (SUBMITTED/APPROVED) processes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TableFull;
-
 /// A fixed-capacity, insertion-ordered table of [`IssuanceProcess`]es (one
 /// per accepted Credential Request), keyed by process id (the DCP
 /// `issuerPid`). Same shape as [`SeenJtiCache`]: O(1) lookup by id via the
@@ -141,31 +141,92 @@ impl RequestTable {
         self.records.is_empty()
     }
 
-    /// Records a newly accepted Credential Request under `id`. `id` is
-    /// always a freshly minted UUID at every call site, so this never
-    /// overwrites an existing entry. When the table is at `capacity`, the
+    /// The saved processes. An APPROVED one with a credential was being
+    /// delivered when the hub stopped: the holder may have it, so the process
+    /// ends there and the credential keeps its record. Without a credential,
+    /// nothing was sent yet, and the delivery can start (`crate::start_issuer`).
+    /// If that end can't be saved (a full disk), the hub starts all the same:
+    /// the next start comes to it again.
+    pub fn load(
+        capacity: usize,
+        issued: &IssuedCredentials,
+        now: u64,
+        records: &Records,
+    ) -> Result<Self, StoreError> {
+        let mut table = Self::new(capacity);
+        let with_credential: HashSet<&str> = issued
+            .all()
+            .map(|c| c.issuance_process_id.as_str())
+            .collect();
+        let mut changes = Changes::default();
+        for (_, stored) in records.load::<StoredProcess>(Table::Processes)? {
+            let mut process = IssuanceProcess::from(stored);
+            if process.state == ProcessState::Approved
+                && with_credential.contains(process.id.as_str())
+            {
+                process.transition(ProcessState::Errored, now);
+                process.error_detail = Some(
+                    "the hub stopped during the delivery: the holder may have the credential, \
+                     which can be revoked"
+                        .to_string(),
+                );
+                changes = changes.process(&process);
+            }
+            table.push(process);
+        }
+        // A failure is already logged.
+        let _ = records.save(changes);
+        Ok(table)
+    }
+
+    /// Records a newly accepted Credential Request, whose id is always a
+    /// freshly minted UUID. See [`insertion`](Self::insertion).
+    pub fn insert(
+        &mut self,
+        process: IssuanceProcess,
+        records: &Records,
+    ) -> Result<(), IssuerError> {
+        let (evicted, changes) = self.insertion(&process)?;
+        records.save(changes)?;
+        self.remove(&evicted);
+        self.push(process);
+        Ok(())
+    }
+
+    /// What adding `process` changes, and which records are evicted for it.
+    /// When the table is at `capacity`, the
     /// oldest *terminal* (DELIVERED/ERRORED/REJECTED) record is evicted to
     /// make room. SUBMITTED processes wait on an operator decision and
     /// APPROVED ones are mid-delivery, so neither is ever evicted by other
     /// callers' traffic (review finding, 2026-10-14); if nothing is
-    /// evictable the new request is refused ([`TableFull`]) instead.
-    pub fn insert(&mut self, id: String, record: IssuanceProcess) -> Result<(), TableFull> {
-        while self.records.len() >= self.capacity {
-            let oldest_terminal = self.order.iter().position(|id| {
-                self.records
-                    .get(id)
-                    .is_none_or(|record| record.state.is_terminal())
-            });
-            match oldest_terminal.and_then(|position| self.order.remove(position)) {
-                Some(oldest) => {
-                    self.records.remove(&oldest);
-                }
-                None => return Err(TableFull),
-            }
+    /// evictable the new request is refused instead.
+    pub fn insertion(
+        &self,
+        process: &IssuanceProcess,
+    ) -> Result<(Vec<String>, Changes), IssuerError> {
+        let excess = (self.records.len() + 1).saturating_sub(self.capacity);
+        let evicted: Vec<String> = self
+            .iter()
+            .filter(|p| p.state.is_terminal())
+            .take(excess)
+            .map(|p| p.id.clone())
+            .collect();
+        if evicted.len() < excess {
+            return Err(IssuerError::Full(
+                "too many credential requests in flight".into(),
+            ));
         }
-        self.records.insert(id.clone(), record);
-        self.order.push_back(id);
-        Ok(())
+        let mut changes = Changes::default().process(process);
+        for id in &evicted {
+            changes = changes.delete(Table::Processes, id);
+        }
+        Ok((evicted, changes))
+    }
+
+    /// Adds a process, already saved.
+    pub fn push(&mut self, process: IssuanceProcess) {
+        self.order.push_back(process.id.clone());
+        self.records.insert(process.id.clone(), process);
     }
 
     /// SUBMITTED processes of `holder_id`, and in total - for the pending
@@ -175,7 +236,7 @@ impl RequestTable {
     pub fn pending_counts(&self, holder_id: &str) -> (usize, usize) {
         self.records
             .values()
-            .filter(|p| p.state == crate::issuer::ProcessState::Submitted)
+            .filter(|p| p.state == ProcessState::Submitted)
             .fold((0, 0), |(mine, all), p| {
                 (mine + usize::from(p.holder_id == holder_id), all + 1)
             })
@@ -194,10 +255,32 @@ impl RequestTable {
         self.order.iter().filter_map(|id| self.records.get(id))
     }
 
-    /// Every tracked process, mutably, in no particular order.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut IssuanceProcess> {
-        self.records.values_mut()
+    /// Replaces the record of a tracked process, already saved.
+    pub fn replace(&mut self, process: IssuanceProcess) {
+        if let Some(record) = self.records.get_mut(&process.id) {
+            *record = process;
+        }
     }
+
+    /// Forgets `ids`, already deleted from the saved state.
+    pub fn remove(&mut self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.records.remove(id);
+        }
+        self.order.retain(|id| self.records.contains_key(id));
+    }
+}
+
+/// What [`AppState::with_vault`] could not read.
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error(transparent)]
+    Keys(#[from] KeyStoreError),
+    #[error(transparent)]
+    Records(#[from] StoreError),
 }
 
 /// Shared application state. Deliberately a single struct used by both
@@ -239,7 +322,13 @@ pub struct AppState {
     pub holders: Mutex<HolderRegistry>,
     /// Issued-credential records and the StatusList2021 revocation list.
     pub issued: Mutex<IssuedCredentials>,
+    /// Where the four tables above are saved (Issuer Service mode, with a
+    /// vault).
+    pub records: Records,
     pub http: reqwest::Client,
+    /// [`Self::http`], but a redirect is the answer: for the delivery of a
+    /// credential, which goes to one endpoint, once.
+    pub http_no_redirects: reqwest::Client,
     /// Deny-by-default allow-list every outbound request this process makes
     /// to a destination not entirely of its own choosing must be checked
     /// against before the network call happens - see `crate::outbound`'s
@@ -272,13 +361,18 @@ pub struct AppState {
 impl AppState {
     /// State whose identities have new keys, lost with the process.
     pub fn new(config: Config) -> Self {
-        Self::with_keys(config, &EphemeralKeys).expect("ephemeral keys never fail")
+        Self::with_vault(config, &EphemeralKeys).expect("an empty state is always valid")
     }
 
-    /// State whose identities sign with the keys `keys` holds for them.
-    pub fn with_keys(config: Config, keys: &dyn KeyStore) -> Result<Self, KeyStoreError> {
+    /// State with the identities, and in Issuer Service mode the issuer's
+    /// state, that `vault` holds. Fails rather than start without a part of it.
+    pub fn with_vault(config: Config, vault: &dyn Vault) -> Result<Self, VaultError> {
         let identity =
-            ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), keys)?;
+            ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), vault)?;
+        let records = match config.mode {
+            Mode::IssuerService => Records::new(vault.records(identity.own_did())?),
+            Mode::CredentialService => Records::default(),
+        };
         let scope_matcher = ScopeMatcher::new(&config.scope_pattern)
             .expect("configured scope pattern is a valid regex");
         let sts_config = StsConfig::new(
@@ -323,39 +417,8 @@ impl AppState {
                 .flatten()
             }));
         let outbound = OutboundPolicy::new(outbound_hosts);
-        // `host.docker.internal` always resolves to loopback for this
-        // `host.docker.internal` always resolves to loopback for this
-        // process's own outbound requests - it never means anything else
-        // outside a container. This is what lets this process, when run
-        // natively alongside a Dockerized `dcp-tck-runtime` container (see
-        // `tests/dcp_tck.rs`), resolve `did:web:host.docker.internal%3A<port>:...`
-        // identities the TCK hosts and self-references (e.g. its own
-        // `issuer`/`verifier` DIDs) via the exact same docker-published port
-        // the container itself reaches back through - see
-        // `tests/dcp_tck.rs`'s module doc comment for the full networking
-        // picture (this "hairpin" round trip is why a single, fixed
-        // published port works for both directions rather than needing
-        // `host.docker.internal` to be independently resolvable on the bare
-        // host). `reqwest::ClientBuilder::resolve` overrides only the IP;
-        // the port from the request URL is used unchanged.
-        let mut http = reqwest::Client::builder()
-            .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
-            .timeout(OUTBOUND_REQUEST_TIMEOUT)
-            .resolve(
-                HOST_DOCKER_INTERNAL,
-                std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
-            )
-            .redirect(redirect_policy(outbound.clone()));
-        // Operator-supplied trust anchors (`--extra-root-cert`), added to -
-        // never replacing - the built-in web roots.
-        for pem in &config.extra_root_certs {
-            let certificate = reqwest::Certificate::from_pem(pem)
-                .expect("--extra-root-cert is a PEM certificate");
-            http = http.add_root_certificate(certificate);
-        }
-        let http = http
-            .build()
-            .expect("reqwest client with a static host.docker.internal override builds");
+        let http = http_client(&config, redirect_policy(outbound.clone()));
+        let http_no_redirects = http_client(&config, reqwest::redirect::Policy::none());
 
         #[cfg(feature = "trusted-issuers-registry")]
         let registry_trust = config
@@ -363,7 +426,11 @@ impl AppState {
             .clone()
             .map(RegistryTrust::new);
 
-        let definitions = DefinitionCatalog::configured(&config.issuer, dcp_core::now_secs());
+        let now = dcp_core::now_secs();
+        let definitions = DefinitionCatalog::load(&config.issuer, now, &records)?;
+        let holders = HolderRegistry::load(&records)?;
+        let issued = IssuedCredentials::load(&records)?;
+        let requests = RequestTable::load(MAX_TRACKED_REQUESTS, &issued, now, &records)?;
 
         Ok(Self {
             config,
@@ -371,12 +438,14 @@ impl AppState {
             sts_config,
             scope_matcher,
             store: InMemoryCredentialStore::new(),
-            requests: Mutex::new(RequestTable::new(MAX_TRACKED_REQUESTS)),
+            requests: Mutex::new(requests),
             delivery_semaphore: tokio::sync::Semaphore::new(MAX_IN_FLIGHT_DELIVERIES),
             definitions: Mutex::new(definitions),
-            holders: Mutex::new(HolderRegistry::default()),
-            issued: Mutex::new(IssuedCredentials::default()),
+            holders: Mutex::new(holders),
+            issued: Mutex::new(issued),
+            records,
             http,
+            http_no_redirects,
             outbound,
             #[cfg(feature = "trusted-issuers-registry")]
             registry_trust,
@@ -390,9 +459,77 @@ impl AppState {
         self.config.mode
     }
 
+    /// Deletes the records of the credentials that expired at least
+    /// `Config::credential_retention_secs` before `now`, whose status-list
+    /// indexes become free, and the processes that ended as long ago and have
+    /// no credential left. Returns how many credentials.
+    pub fn purge_expired(&self, now: u64) -> Result<usize, StoreError> {
+        let before = now.saturating_sub(self.config.credential_retention_secs);
+        let mut requests = self.requests.lock().expect("requests lock poisoned");
+        let mut issued = self.issued.lock().expect("issued lock poisoned");
+        let (old, kept): (Vec<_>, Vec<_>) = issued.all().partition(|c| c.expires_at < before);
+        let in_use: HashSet<&str> = kept
+            .iter()
+            .map(|c| c.issuance_process_id.as_str())
+            .collect();
+        let credentials: Vec<String> = old.iter().map(|c| c.id.clone()).collect();
+        let processes: Vec<String> = requests
+            .iter()
+            .filter(|p| p.state.is_terminal() && p.state_timestamp < before)
+            .filter(|p| !in_use.contains(p.id.as_str()))
+            .map(|p| p.id.clone())
+            .collect();
+        let mut changes = Changes::default();
+        for id in &credentials {
+            changes = changes.delete(Table::Credentials, id);
+        }
+        for id in &processes {
+            changes = changes.delete(Table::Processes, id);
+        }
+        self.records.save(changes)?;
+        issued.remove(&credentials);
+        requests.remove(&processes);
+        Ok(credentials.len())
+    }
+
     pub fn base_url(&self) -> String {
         self.config.base_url()
     }
+}
+
+/// A client for outbound requests, which follows redirects as `redirects` says.
+fn http_client(config: &Config, redirects: reqwest::redirect::Policy) -> reqwest::Client {
+    // `host.docker.internal` always resolves to loopback for this
+    // process's own outbound requests - it never means anything else
+    // outside a container. This is what lets this process, when run
+    // natively alongside a Dockerized `dcp-tck-runtime` container (see
+    // `tests/dcp_tck.rs`), resolve `did:web:host.docker.internal%3A<port>:...`
+    // identities the TCK hosts and self-references (e.g. its own
+    // `issuer`/`verifier` DIDs) via the exact same docker-published port
+    // the container itself reaches back through - see
+    // `tests/dcp_tck.rs`'s module doc comment for the full networking
+    // picture (this "hairpin" round trip is why a single, fixed
+    // published port works for both directions rather than needing
+    // `host.docker.internal` to be independently resolvable on the bare
+    // host). `reqwest::ClientBuilder::resolve` overrides only the IP;
+    // the port from the request URL is used unchanged.
+    let mut http = reqwest::Client::builder()
+        .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
+        .timeout(OUTBOUND_REQUEST_TIMEOUT)
+        .resolve(
+            HOST_DOCKER_INTERNAL,
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        )
+        .redirect(redirects);
+    // Operator-supplied trust anchors (`--extra-root-cert`), added to -
+    // never replacing - the built-in web roots.
+    for pem in &config.extra_root_certs {
+        let certificate =
+            reqwest::Certificate::from_pem(pem).expect("--extra-root-cert is a PEM certificate");
+        http = http.add_root_certificate(certificate);
+    }
+    http.build()
+        .expect("reqwest client with a static host.docker.internal override builds")
 }
 
 /// How many redirects one outbound request may follow, the same ceiling

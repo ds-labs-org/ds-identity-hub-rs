@@ -7,7 +7,7 @@ use std::path::Path;
 use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use dcp_core::{jwk_to_verifying_key, sign_jws, verify_jws_signature};
-use identity_hub_http::{Config, Mode, build, build_with_keys};
+use identity_hub_http::{Config, Mode, build, build_with_vault};
 use identity_hub_vault_oxnative::OxnativeVault;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -26,7 +26,7 @@ fn config() -> Config {
 /// signed with its own key, then shuts it down.
 async fn run(dir: &Path) -> (Value, String) {
     let vault = OxnativeVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
-    let (state, router) = build_with_keys(config(), &vault).unwrap();
+    let (state, router) = build_with_vault(config(), &vault).unwrap();
     let token = sign_jws(
         &json!({"iss": state.identity.own_did()}),
         &state.identity.key_pair.signing_key(),

@@ -5,17 +5,21 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
-description = "Persistent identity keys for ds-identity-hub-rs, encrypted at rest in an oxnative vault column family."
+description = "Persistent identity keys and issuer state for ds-identity-hub-rs, encrypted at rest in an oxnative vault column family."
 
 [dependencies]
 ds-dcp-core-rs = { workspace = true }
 identity-hub-core = { path = "../identity-hub-core", default-features = false }
 # Pinned by rev: oxnative is young and under heavy development. This is its
 # main, where the `vault` feature is merged. The Oxigraph fork is not needed:
-# a key store is key-value, and the fork's own vaulted graphs are not wired
+# this store is key-value, and the fork's own vaulted graphs are not wired
 # into its public API yet.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "b14e6f1e8ab8b41d3311be532f478cafc3210d3c", features = ["vault"] }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "4849ac2f7dc2e807ad24bb7bc61ef1b6f0c9e19c", features = ["vault"] }
 zeroize = "1.8"
 
 [dev-dependencies]
 tempfile = "3"
+
+# To make a write fail.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }

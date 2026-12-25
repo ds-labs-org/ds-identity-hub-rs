@@ -21,6 +21,7 @@ use identity_hub_core::messages::{
     CredentialRequestMessage, CredentialStatus, IssuerMetadata, PresentationQueryMessage,
     PresentationResponseMessage,
 };
+use identity_hub_core::records::Table;
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_core::sts::{self, StsTokenRequest};
 
@@ -29,10 +30,12 @@ use crate::config::{HolderApproval, Mode};
 #[cfg(feature = "vc11")]
 use crate::issuer::STATUS_LIST_CONTEXT;
 use crate::issuer::{
-    CredentialDefinition, CredentialRecordStatus, Holder, HolderStatus, IssuanceProcess,
-    IssuedCredential, MAX_PENDING_PROCESSES, MAX_PENDING_PROCESSES_PER_HOLDER,
-    MAX_REQUEST_CREDENTIALS, ProcessState, status_list_path,
+    CredentialDefinition, CredentialRecordStatus, Holder, HolderRegistry, HolderStatus,
+    IssuanceProcess, IssuedCredential, IssuerError, MAX_ACCESS_TOKEN_BYTES, MAX_HOLDER_PID_BYTES,
+    MAX_PENDING_PROCESSES, MAX_PENDING_PROCESSES_PER_HOLDER, MAX_REQUEST_CREDENTIALS, ProcessState,
+    status_list_path,
 };
+use crate::persistence::Changes;
 use crate::registry_trust::{check_issuer, registry_configured};
 use crate::state::AppState;
 use crate::validation::{
@@ -653,6 +656,17 @@ async fn credential_request(
         .get("token")
         .and_then(Value::as_str)
         .map(|s| s.to_string());
+    // Both are saved with the process.
+    let too_long = |what: &str, max: usize| {
+        let why = format!("{what} must be at most {max} bytes");
+        (StatusCode::BAD_REQUEST, why).into_response()
+    };
+    if message.holder_pid.len() > MAX_HOLDER_PID_BYTES {
+        return too_long("holderPid", MAX_HOLDER_PID_BYTES);
+    }
+    if delivery_bearer.as_ref().map_or(0, String::len) > MAX_ACCESS_TOKEN_BYTES {
+        return too_long("the token claim", MAX_ACCESS_TOKEN_BYTES);
+    }
 
     // Deduplicated, first occurrence first: asking twice for the same
     // definition in one request yields one credential, not two.
@@ -709,12 +723,11 @@ async fn credential_request(
                     status,
                     created_at: now,
                 };
-                match holders.insert(new_holder) {
+                match holders.insert(new_holder, &state.records) {
                     Ok(holder) => holder,
                     Err(err) => {
-                        tracing::warn!(?err, "refusing credential request: holder registry full");
-                        return (StatusCode::SERVICE_UNAVAILABLE, "holder registry is full")
-                            .into_response();
+                        tracing::warn!(%err, "refusing credential request");
+                        return refusal(&err, "holder registry is full").into_response();
                     }
                 }
             }
@@ -745,7 +758,6 @@ async fn credential_request(
             }
         }
         let inserted = requests.insert(
-            process_id.clone(),
             IssuanceProcess {
                 id: process_id.clone(),
                 state: process_state,
@@ -759,13 +771,10 @@ async fn credential_request(
                 delivery_bearer,
                 delivery_started: false,
             },
+            &state.records,
         );
-        if inserted.is_err() {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "too many credential requests in flight",
-            )
-                .into_response();
+        if let Err(err) = inserted {
+            return refusal(&err, "too many credential requests in flight").into_response();
         }
         process_state == ProcessState::Approved
     };
@@ -782,6 +791,33 @@ async fn credential_request(
             .expect("request id is a valid header value"),
     );
     response
+}
+
+/// The answer to a request for a credential that the issuer's state has no
+/// room for (`full` says where), or that can't be saved.
+pub(crate) fn refusal(err: &IssuerError, full: &'static str) -> (StatusCode, &'static str) {
+    match err {
+        IssuerError::Storage(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the issuer can't save its state",
+        ),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, full),
+    }
+}
+
+/// Starts the deliveries that were approved before a restart and had not
+/// begun.
+pub(crate) fn resume_deliveries(state: &Arc<AppState>) {
+    let approved: Vec<String> = {
+        let requests = state.requests.lock().expect("requests lock poisoned");
+        let approved = requests
+            .iter()
+            .filter(|p| p.state == ProcessState::Approved && !p.delivery_started);
+        approved.map(|p| p.id.clone()).collect()
+    };
+    for process_id in approved {
+        spawn_delivery(state.clone(), process_id);
+    }
 }
 
 /// Starts the asynchronous delivery of an `APPROVED` issuance process - from
@@ -804,14 +840,45 @@ struct DeliveryJob {
     definitions: Vec<CredentialDefinition>,
 }
 
+/// Why a delivery is not known to have succeeded.
+enum DeliveryError {
+    /// The credentials were not sent.
+    Failed(String),
+    /// They may have been: the holder may have them, whatever it answered.
+    Unconfirmed(String),
+}
+
+impl From<String> for DeliveryError {
+    fn from(why: String) -> Self {
+        Self::Failed(why)
+    }
+}
+
+impl From<&str> for DeliveryError {
+    fn from(why: &str) -> Self {
+        Self::Failed(why.to_string())
+    }
+}
+
+/// The holder to deliver to, unless it was rejected since its request was
+/// approved.
+fn approved_holder<'a>(holders: &'a HolderRegistry, id: &str) -> Result<&'a Holder, &'static str> {
+    match holders.get(id) {
+        Some(holder) if holder.status == HolderStatus::Approved => Ok(holder),
+        Some(_) => Err("the holder is no longer approved"),
+        None => Err("the holder's record no longer exists"),
+    }
+}
+
 /// The asynchronous half of the Credential Request API: resolves the
 /// holder's own `did:web` document to find its `CredentialService`
 /// endpoint, mints a self-issued token addressed to it, signs one real VC
 /// per requested credential definition, and delivers them via the Storage
 /// API - see `credential.issuance.protocol.md`, step 7 of the Issuance
-/// Flow. Success records an issued-credential entry per VC and moves the
+/// Flow. Each VC gets an issued-credential entry before it is sent, so that
+/// it can be revoked whatever happens next. Success confirms them and moves the
 /// process to `DELIVERED`; any failure moves it to `ERRORED` with the reason
-/// in `errorDetail`.
+/// in `errorDetail`, and deletes them if the VCs were not sent.
 async fn deliver_issued_credential(state: Arc<AppState>, process_id: String) {
     // Caps how many delivery tasks are doing outbound network I/O at once
     // (`AppState::delivery_semaphore`, `state::MAX_IN_FLIGHT_DELIVERIES`) -
@@ -827,12 +894,14 @@ async fn deliver_issued_credential(state: Arc<AppState>, process_id: String) {
         .expect("delivery_semaphore is never closed");
 
     // Claim the process: only one still APPROVED (not rejected while it
-    // queued on the semaphore) is delivered, and once claimed a rejection
-    // no longer touches it.
+    // queued on the semaphore) is delivered. Once claimed a rejection no
+    // longer touches it: the delivery itself checks the holder's status.
     let process = {
         let mut requests = state.requests.lock().expect("requests lock poisoned");
         match requests.get_mut(&process_id) {
-            Some(process) if process.state == ProcessState::Approved => {
+            Some(process)
+                if process.state == ProcessState::Approved && !process.delivery_started =>
+            {
                 process.delivery_started = true;
                 process.clone()
             }
@@ -852,82 +921,96 @@ async fn deliver_issued_credential(state: Arc<AppState>, process_id: String) {
             })
             .collect()
     };
+    let mut recorded = Vec::new();
     let outcome = match definitions {
         Ok(definitions) => {
-            let mut allocated = Vec::new();
-            let outcome = try_deliver_issued_credential(
-                &state,
-                &mut allocated,
-                DeliveryJob {
-                    process_id: process.id.clone(),
-                    holder_id: process.holder_id.clone(),
-                    holder_pid: process.holder_pid.clone(),
-                    holder_did: process.holder_did.clone(),
-                    delivery_bearer: process.delivery_bearer.clone(),
-                    definitions,
-                },
-            )
-            .await;
-            if outcome.is_err() {
-                // Nothing was issued: hand the indexes back (see
-                // `issuer::StatusList`).
-                let mut issued = state.issued.lock().expect("issued lock poisoned");
-                for index in allocated {
-                    issued.status_list.release(index);
-                }
-            }
-            outcome
+            let job = DeliveryJob {
+                process_id: process.id.clone(),
+                holder_id: process.holder_id.clone(),
+                holder_pid: process.holder_pid.clone(),
+                holder_did: process.holder_did.clone(),
+                delivery_bearer: process.delivery_bearer.clone(),
+                definitions,
+            };
+            try_deliver_issued_credential(&state, &mut recorded, job).await
         }
-        Err(err) => Err(err),
+        Err(err) => Err(err.into()),
     };
+    if let Err(DeliveryError::Failed(err) | DeliveryError::Unconfirmed(err)) = &outcome {
+        tracing::warn!(process_id, error = %err, "failed to deliver issued credential");
+    }
 
-    let now = now_secs();
-    let (process_state, error_detail) = match outcome {
-        Ok(records) => {
-            let mut issued = state.issued.lock().expect("issued lock poisoned");
-            for record in records {
-                issued.insert(record);
+    // Lock order: requests -> issued (see `crate::issuer`).
+    let mut requests = state.requests.lock().expect("requests lock poisoned");
+    let mut issued = state.issued.lock().expect("issued lock poisoned");
+    let mut changes = Changes::default();
+    let mut confirmed = Vec::new();
+    let mut deleted = Vec::new();
+    for record in recorded.iter().filter_map(|id| issued.get(id)) {
+        match &outcome {
+            Ok(()) => confirmed.push(IssuedCredential {
+                delivery_confirmed: true,
+                ..record.clone()
+            }),
+            // Revoked meanwhile: the operator's decision stays.
+            Err(DeliveryError::Failed(_)) if record.status == CredentialRecordStatus::Active => {
+                deleted.push(record.id.clone());
             }
-            (ProcessState::Delivered, None)
+            Err(_) => {}
         }
-        Err(err) => {
-            tracing::warn!(process_id, error = %err, "failed to deliver issued credential");
-            (ProcessState::Errored, Some(err))
-        }
+    }
+    changes = confirmed.iter().fold(changes, Changes::credential);
+    for id in &deleted {
+        changes = changes.delete(Table::Credentials, id);
+    }
+    let (process_state, error_detail) = match outcome {
+        Ok(()) => (ProcessState::Delivered, None),
+        Err(DeliveryError::Failed(err)) => (ProcessState::Errored, Some(err)),
+        Err(DeliveryError::Unconfirmed(err)) => (
+            ProcessState::Errored,
+            Some(format!(
+                "{err}: the holder may have the credential, which can be revoked"
+            )),
+        ),
     };
-    if let Some(record) = state
-        .requests
-        .lock()
-        .expect("requests lock poisoned")
-        .get_mut(&process_id)
-    {
-        record.transition(process_state, now);
-        record.error_detail = error_detail;
+    let process = requests.get(&process_id).cloned().map(|mut process| {
+        process.transition(process_state, now_secs());
+        process.error_detail = error_detail;
+        process
+    });
+    changes = process.iter().fold(changes, Changes::process);
+    // The delivery ended as it did, saved or not. If not, the next start finds
+    // it interrupted, with the credentials still recorded.
+    let _ = state.records.save(changes);
+    for record in confirmed {
+        issued.replace(record);
+    }
+    issued.remove(&deleted);
+    if let Some(process) = process {
+        requests.replace(process);
     }
 }
 
-/// `allocated` receives every status-list index taken, so the caller can
-/// release them if delivery fails.
+/// `recorded` receives the ids of the credentials recorded, for the caller to
+/// confirm or delete.
 async fn try_deliver_issued_credential(
     state: &AppState,
-    allocated: &mut Vec<usize>,
+    recorded: &mut Vec<String>,
     job: DeliveryJob,
-) -> Result<Vec<IssuedCredential>, String> {
+) -> Result<(), DeliveryError> {
     let holder_did = job.holder_did.as_str();
     // What each credential will say, before anything is sent: a holder gets
     // all it asked for or nothing.
     let subjects: Vec<Map<String, Value>> = {
         let holders = state.holders.lock().expect("holders lock poisoned");
-        let holder = holders
-            .get(&job.holder_id)
-            .ok_or("the holder's record no longer exists")?;
+        let holder = approved_holder(&holders, &job.holder_id)?;
         job.definitions
             .iter()
             .map(|definition| {
                 let attestations = &state.config.issuer.attestations;
                 attestations.subject_claims(definition, holder)
             })
-            .collect::<Result<_, _>>()?
+            .collect::<Result<_, String>>()?
     };
     // 2026-09-20 independent security audit, Finding 5 (HIGH): the holder's
     // own DID is a value this service was itself asked to resolve as part
@@ -949,39 +1032,60 @@ async fn try_deliver_issued_credential(
         .check_url(&endpoint)
         .map_err(|e| e.to_string())?;
 
-    let mut containers = Vec::with_capacity(job.definitions.len());
-    let mut records = Vec::with_capacity(job.definitions.len());
-    for (definition, subject) in job.definitions.iter().zip(subjects) {
-        let index = state
-            .issued
-            .lock()
-            .expect("issued lock poisoned")
-            .status_list
-            .allocate()
-            .ok_or(
-                "the revocation status list is exhausted; no further credentials can be issued",
-            )?;
-        allocated.push(index);
-        let minted = mint_credential(state, definition, holder_did, subject, index);
-        containers.push(CredentialContainer {
-            credential_type: definition.credential_type.clone(),
-            payload: json!(minted.jws),
-            format: definition.profile.to_string(),
-        });
-        records.push(IssuedCredential {
-            id: minted.id,
-            credential_type: definition.credential_type.clone(),
-            credential_definition_id: definition.id.clone(),
-            holder_id: job.holder_id.clone(),
-            holder_did: holder_did.to_string(),
-            issuance_process_id: job.process_id.clone(),
-            format: definition.format,
-            issued_at: minted.issued_at,
-            expires_at: minted.expires_at,
-            status: CredentialRecordStatus::Active,
-            status_list_index: index,
-        });
-    }
+    // Signed and recorded in one step. The index of a credential that can't be
+    // recorded is freed: nobody has seen it. The holders stay locked (lock
+    // order: holders -> issued) so that a rejection comes either before, and
+    // nothing is sent, or after, and finds the credentials to revoke.
+    let containers = {
+        let holders = state.holders.lock().expect("holders lock poisoned");
+        approved_holder(&holders, &job.holder_id)?;
+        let mut issued = state.issued.lock().expect("issued lock poisoned");
+        let mut containers = Vec::with_capacity(job.definitions.len());
+        let mut records: Vec<IssuedCredential> = Vec::with_capacity(job.definitions.len());
+        let mut error = None;
+        for (definition, subject) in job.definitions.iter().zip(subjects) {
+            let Some(index) = issued.status_list.allocate() else {
+                error = Some(
+                    "the revocation status list is exhausted; no further credentials can be issued"
+                        .to_string(),
+                );
+                break;
+            };
+            let minted = mint_credential(state, definition, holder_did, subject, index);
+            containers.push(CredentialContainer {
+                credential_type: definition.credential_type.clone(),
+                payload: json!(minted.jws),
+                format: definition.profile.to_string(),
+            });
+            records.push(IssuedCredential {
+                id: minted.id,
+                credential_type: definition.credential_type.clone(),
+                credential_definition_id: definition.id.clone(),
+                holder_id: job.holder_id.clone(),
+                holder_did: holder_did.to_string(),
+                issuance_process_id: job.process_id.clone(),
+                format: definition.format,
+                issued_at: minted.issued_at,
+                expires_at: minted.expires_at,
+                status: CredentialRecordStatus::Active,
+                status_list_index: index,
+                delivery_confirmed: false,
+            });
+        }
+        let changes = records.iter().fold(Changes::default(), Changes::credential);
+        let error = error.or_else(|| state.records.save(changes).err().map(|e| e.to_string()));
+        if let Some(error) = error {
+            for record in records {
+                issued.status_list.release(record.status_list_index);
+            }
+            return Err(error.into());
+        }
+        for record in records {
+            recorded.push(record.id.clone());
+            issued.insert(record);
+        }
+        containers
+    };
 
     let message = CredentialMessage {
         context: vec![identity_hub_core::messages::DCP_CONTEXT.to_string()],
@@ -1018,17 +1122,29 @@ async fn try_deliver_issued_credential(
     );
 
     let response = state
-        .http
+        .http_no_redirects
         .post(format!("{endpoint}/credentials"))
         .bearer_auth(si_token)
         .json(&message)
         .send()
         .await
-        .map_err(|e| e.to_string())?;
-    if !response.status().is_success() {
-        return Err(format!("Storage API returned HTTP {}", response.status()));
+        .map_err(|e| {
+            // Never sent. Otherwise the request may have arrived.
+            if e.is_connect() || e.is_builder() {
+                DeliveryError::Failed(e.to_string())
+            } else {
+                DeliveryError::Unconfirmed(e.to_string())
+            }
+        })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
     }
-    Ok(records)
+    // Even a refusal: it can come from a proxy, or after the credentials were
+    // stored.
+    Err(DeliveryError::Unconfirmed(format!(
+        "Storage API returned HTTP {status}"
+    )))
 }
 
 /// A freshly signed credential and the facts its record needs.
