@@ -288,11 +288,18 @@ async fn update_definition(State(state): State<Arc<AppState>>, body: Bytes) -> R
         Ok(input) => input,
         Err(err) => return err.into_response(),
     };
-    let definition = match input.into_definition(&state.config.issuer.attestations, now_secs()) {
+    let names_format = input.format.is_some() || input.profile.is_some();
+    let mut definition = match input.into_definition(&state.config.issuer.attestations, now_secs())
+    {
         Ok(definition) => definition,
         Err(err) => return err.into_response(),
     };
     let mut catalog = state.definitions.lock().expect("definitions lock poisoned");
+    // As in EDC, an update that names no format keeps the one it has.
+    if !names_format && let Some(existing) = catalog.get(&definition.id) {
+        definition.format = existing.format;
+        definition.profile = existing.profile;
+    }
     match catalog.update(definition) {
         Ok(updated) => Json(updated).into_response(),
         Err(err) => err.into_response(),

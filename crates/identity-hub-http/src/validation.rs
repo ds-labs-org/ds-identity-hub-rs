@@ -17,6 +17,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use identity_hub_core::credential::{CredentialFormat, JwtCredential};
 use identity_hub_core::messages::{CredentialContainer, CredentialObject, IssuerMetadata};
 
 use crate::outbound::OutboundPolicy;
@@ -52,25 +53,28 @@ pub enum ValidationError {
     ForeignSubject(String),
     #[error("credential is outside its validity period")]
     OutsideValidity,
-    #[error("credentialType '{0}' is not one of the credential's own vc.type")]
+    #[error("credentialType '{0}' is not one of the credential's own types")]
     TypeNotInCredential(String),
 }
 
-/// How far a credential's `nbf` may be ahead of this clock.
-const CLOCK_SKEW_SECS: u64 = 60;
+/// `format` labels that say the credential is a JWT but not of which data
+/// model: what this hub sent until 2026-12-25, and OID4VCI's identifiers.
+const GENERIC_JWT_LABELS: &[&str] = &["jwt", "jwt_vc_json", "vc+jwt"];
+
+/// How far the start of a credential's validity may be ahead of this clock.
+pub(crate) const CLOCK_SKEW_SECS: u64 = 60;
 
 /// What a JWT-format credential delivered to the Storage API says about
-/// itself, checked after [`verify_credential_proofs`] has verified its
-/// signature (2026-10-16 project audit, E2): its issuer (`iss`) must be on
+/// itself ([`JwtCredential`] says where, per data model), checked after
+/// [`verify_credential_proofs`] has verified its signature (2026-10-16
+/// project audit, E2): its issuer must be on
 /// `trusted_issuer_dids` (`None` when a trusted issuers registry checks
 /// each credential's issuer instead), it must be bound to this Credential
-/// Service's own DID
-/// (`sub`, or `vc.credentialSubject.id` when there is no `sub`), and `now`
-/// must be inside its validity window (`nbf`, `exp`, when present). Before
+/// Service's own DID, and `now` must be inside its validity period. Before
 /// this, a trusted deliverer could store a credential signed by anybody,
 /// already expired, or belonging to another holder, and the Presentation
 /// API would hand it out as this holder's. The container's `credentialType`
-/// must also be one of the credential's own `vc.type` (2026-11-01 audit):
+/// must also be one of the credential's own types (2026-11-01 audit):
 /// it is the type the registry is asked about and presentations select by.
 pub fn check_credential_claims(
     credentials: &[CredentialContainer],
@@ -86,12 +90,19 @@ pub fn check_credential_claims(
         })?;
         let (_, _, payload) =
             dcp_core::decode_jws_unverified(jws).map_err(ValidationError::UnverifiableProof)?;
-        if !has_type(&payload, &container.credential_type) {
+        let credential =
+            JwtCredential::read(&payload).map_err(ValidationError::UnverifiableProof)?;
+        if !credential
+            .types()
+            .contains(&container.credential_type.as_str())
+        {
             return Err(ValidationError::TypeNotInCredential(
                 container.credential_type.clone(),
             ));
         }
-        let issuer = payload.get("iss").and_then(Value::as_str).unwrap_or("");
+        let issuer = credential
+            .issuer()
+            .map_err(ValidationError::UnverifiableProof)?;
         if let Some(trusted) = trusted_issuer_dids
             && !trusted.iter().any(|t| t == issuer)
         {
@@ -99,45 +110,14 @@ pub fn check_credential_claims(
                 issuer.to_string(),
             ));
         }
-        let subject = payload.get("sub").and_then(Value::as_str).or_else(|| {
-            payload
-                .pointer("/vc/credentialSubject/id")
-                .and_then(Value::as_str)
-        });
-        if subject != Some(own_did) {
-            return Err(ValidationError::ForeignSubject(
-                subject.unwrap_or("nobody").to_string(),
-            ));
+        if let Some(subject) = credential.foreign_subject(own_did) {
+            return Err(ValidationError::ForeignSubject(subject.to_string()));
         }
-        if !is_within_validity(&payload, now) {
+        if !credential.is_valid_at(now, CLOCK_SKEW_SECS) {
             return Err(ValidationError::OutsideValidity);
         }
     }
     Ok(())
-}
-
-/// Whether a JWT credential's `vc.type` (an array, or a single string)
-/// contains `credential_type`.
-fn has_type(payload: &Value, credential_type: &str) -> bool {
-    match payload.pointer("/vc/type") {
-        Some(Value::String(only)) => only == credential_type,
-        Some(Value::Array(types)) => types.iter().any(|t| t.as_str() == Some(credential_type)),
-        _ => false,
-    }
-}
-
-/// Whether `now` is inside a JWT's `nbf`..`exp` window (each bound only when
-/// present), allowing [`CLOCK_SKEW_SECS`] on `nbf`.
-pub fn is_within_validity(payload: &Value, now: u64) -> bool {
-    let nbf_ok = payload
-        .get("nbf")
-        .and_then(Value::as_u64)
-        .is_none_or(|nbf| nbf <= now + CLOCK_SKEW_SECS);
-    let exp_ok = payload
-        .get("exp")
-        .and_then(Value::as_u64)
-        .is_none_or(|exp| now < exp);
-    nbf_ok && exp_ok
 }
 
 /// `CredentialMessage.status` must be one of [`VALID_CREDENTIAL_MESSAGE_STATUSES`] -
@@ -188,8 +168,8 @@ pub fn check_known_holder_pid(
 /// **Closed set, not a skip** (2026-09-20 independent security audit, HIGH:
 /// see `../../ARCHITECTURE.md`, "What's simplified or stubbed", and
 /// `storage_write_default_posture.rs`): a container whose `format` (after
-/// trimming and lowercasing) contains `"jwt"` is the one shape this service
-/// can actually verify, and takes the path below unchanged. Every other
+/// trimming) names a JWT is the one shape this service can actually verify,
+/// and takes the path below. Every other
 /// value - `"ldp_vc"`, an empty string, anything - is rejected outright
 /// with [`ValidationError::UnsupportedCredentialFormat`] *before* its
 /// `payload` is ever inspected, rather than being stored unverified as
@@ -198,17 +178,11 @@ pub fn check_known_holder_pid(
 /// with this service's own key - turning the Storage API into a signing
 /// oracle for arbitrary attacker-supplied JSON.
 ///
-/// The substring match (not an exact `"jwt"` literal) is deliberate and
-/// pinned by `storage_write_default_posture.rs`'s two compatibility guards:
-/// the real `eclipsedataspacetck/dcp-tck-runtime:latest`'s own
-/// `CredentialFormat` enum (read out of `/app/tck-runtime.jar`, not
-/// guessed) has exactly `VC1_0_JWT` (profile string `vc11-sl2021/jwt`) and
-/// `VC2_0_JOSE` (`vc20-bssl/jwt`), and only `VC1_0_JWT` is used by the two
-/// Credential-Service test packages this bootstrap runs - so both
-/// `"VC1_0_JWT"` and `"vc11-sl2021/jwt"` must stay accepted alongside this
-/// bootstrap's own Issuer Service's `"jwt"` label
-/// (`handlers::try_deliver_issued_credential`), and narrowing to the
-/// literal string `"jwt"` would have silently regressed the TCK.
+/// Labels are matched exactly (a substring match on `"jwt"` until
+/// 2026-12-25 let a build without VC 1.1 take a VC 2.0 credential labelled
+/// `vc11-sl2021/jwt`): the names and profile aliases, which are also those of
+/// the real TCK's own `CredentialFormat` enum (read out of
+/// `/app/tck-runtime.jar`), and [`GENERIC_JWT_LABELS`].
 pub async fn verify_credential_proofs(
     http: &reqwest::Client,
     credentials: &[CredentialContainer],
@@ -216,8 +190,9 @@ pub async fn verify_credential_proofs(
     outbound: &OutboundPolicy,
 ) -> Result<(), ValidationError> {
     for container in credentials {
-        let format = container.format.trim().to_lowercase();
-        if !format.contains("jwt") {
+        // A label naming one format holds the credential to it, as in EDC.
+        let labelled = CredentialFormat::parse(&container.format);
+        if labelled.is_none() && !GENERIC_JWT_LABELS.contains(&container.format.trim()) {
             return Err(ValidationError::UnsupportedCredentialFormat(
                 container.format.clone(),
             ));
@@ -229,13 +204,22 @@ pub async fn verify_credential_proofs(
         })?;
         let (_, header, payload) =
             dcp_core::decode_jws_unverified(jws).map_err(ValidationError::UnverifiableProof)?;
-        let vc_issuer = payload.get("iss").and_then(Value::as_str).ok_or_else(|| {
-            ValidationError::UnverifiableProof("credential has no iss claim".to_string())
-        })?;
+        let credential =
+            JwtCredential::read(&payload).map_err(ValidationError::UnverifiableProof)?;
+        if labelled.is_some_and(|format| format != credential.format) {
+            return Err(ValidationError::UnverifiableProof(format!(
+                "a credential labelled '{}' is a {} one",
+                container.format,
+                credential.format.name()
+            )));
+        }
+        let vc_issuer = credential
+            .issuer()
+            .map_err(ValidationError::UnverifiableProof)?;
         let kid = header.get("kid").and_then(Value::as_str).ok_or_else(|| {
             ValidationError::UnverifiableProof("credential JWS has no kid header".to_string())
         })?;
-        // The credential's own `iss` is data carried inside a message body
+        // The credential's own issuer is data carried inside a message body
         // this service did not author - checked before `resolve_did`,
         // mirroring `auth::verify_bearer_token`'s ordering for the same
         // reason (2026-09-20 audit, outbound request confinement).

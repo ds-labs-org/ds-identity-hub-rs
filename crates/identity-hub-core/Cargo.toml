@@ -17,3 +17,9 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 regex = { workspace = true }
+chrono = { workspace = true }
+
+[features]
+default = ["vc11"]
+# Legacy: VC Data Model 1.1 credentials (the DCP profile `vc11-sl2021/jwt`).
+vc11 = []

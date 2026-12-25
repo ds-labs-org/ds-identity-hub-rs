@@ -42,8 +42,8 @@ or `identity-hub issuer-service`):
   Credential Request API (`POST /credentials`), Credential Request Status
   API (`GET /requests/<id>`), and Issuer Metadata API (`GET /metadata`),
   plus asynchronous delivery of issued credentials to a requester's own
-  Credential Service, a public StatusList2021 revocation list
-  (`GET /statuslist/revocation`), and - on a separate, token-protected
+  Credential Service, a public revocation list for each credential format
+  (see below), and - on a separate, token-protected
   listener - the **Issuer Admin API** the governance console drives (see
   below).
 
@@ -58,7 +58,7 @@ EDC's does; whoever has its client secret can act as the participant.
 
 Each mode also speaks
 [OID4VCI 1.0](https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html)
-on the same port, next to DCP (Pre-Authorized Code flow, `jwt_vc_json`,
+on the same port, next to DCP (Pre-Authorized Code flow, `vc+jwt` or `jwt_vc_json`,
 `jwt` key proofs):
 
 - **Issuer Service = OID4VCI Credential Issuer** — `GET
@@ -196,11 +196,14 @@ once (`503` otherwise).
 `GET /requests/{id}` maps SUBMITTED/APPROVED to `RECEIVED`, DELIVERED to
 `ISSUED`, and ERRORED/REJECTED to `REJECTED`.
 
-Every credential delivered over DCP carries a `StatusList2021Entry`
-pointing at `<base>/statuslist/revocation`, a public JWT
-(`application/vc+jwt`) signed with the issuer key whose
-`credentialSubject.encodedList` is the GZIP + base64 of a
-131072-bit list, most significant bit first.
+Every credential names its bit in a public revocation list, a JWT
+(`application/vc+jwt`) signed with the issuer key. The list has 131072 bits,
+most significant bit first, and is served in the shape of each data model:
+
+| Credential | Entry | List |
+|---|---|---|
+| VC 2.0 | `BitstringStatusListEntry` | `<base>/statuslist/bitstring`, valid 24 hours |
+| VC 1.1 | `StatusList2021Entry` | `<base>/statuslist/revocation` |
 
 All of this state is in memory and lost on restart.
 
@@ -301,6 +304,9 @@ field names are those of EDC IdentityHub's issuer.
   counts.
 - **`credentialDefinitions`** are the types: `id`, `credentialType`, `validity`
   in seconds (default 3600), the `attestations` it draws on and its `mappings`.
+  `format` is `VC2_0_JOSE` (the default) or `VC1_0_JWT`; EDC's `profile`
+  (`vc20-bssl/jwt`, `vc11-sl2021/jwt`) says the same. `additionalContext` adds
+  JSON-LD contexts to the credential, for its own terms.
 - **`mappings`** copy one value each, from `input` to `output`, both dotted
   paths. An `output` starts with `credentialSubject.`. With `required`, a holder
   without the value gets no credential.
@@ -316,6 +322,24 @@ Without a file, the hub issues a `MembershipCredential` with
 ([`default-issuer-config.json`](crates/identity-hub-http/src/default-issuer-config.json)).
 The admin API changes the definitions until the next restart, and can only use
 attestations that are in the file.
+
+### VC 2.0 and VC 1.1
+
+The hub issues, stores and presents credentials of both DCP profiles:
+`vc20-bssl/jwt` (VC Data Model 2.0, the default) and `vc11-sl2021/jwt`
+(VC Data Model 1.1). A holder with both gets one presentation for each.
+
+VC 1.1 is legacy, behind the `vc11` Cargo feature, which is on by default.
+Without it the hub neither issues, stores nor presents VC 1.1 credentials, has
+no StatusList2021 endpoint, and does not start with an `--issuer-config` that
+asks for `VC1_0_JWT`:
+
+```sh
+cargo build --release -p identity-hub-http --no-default-features
+```
+
+**Upgrading:** a definition that names no format was issued as VC 1.1 until
+2026-12-25, and is now VC 2.0. Add `"format": "VC1_0_JWT"` to keep it as it was.
 
 Issuer Admin API flags (issuer-service only):
 

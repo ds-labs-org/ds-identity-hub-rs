@@ -28,9 +28,6 @@ use sha2::{Digest, Sha256};
 
 /// `grant_type` value of the Pre-Authorized Code flow (section 4.1.1).
 pub const PRE_AUTHORIZED_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
-/// The only credential format this hub issues or accepts over OID4VCI
-/// (Appendix A.1.1, "VC Signed as a JWT, Not Using JSON-LD").
-pub const FORMAT_JWT_VC_JSON: &str = "jwt_vc_json";
 /// Required JOSE `typ` header of a key proof JWT (Appendix F.1).
 pub const PROOF_JWT_TYP: &str = "openid4vci-proof+jwt";
 /// Custom URI scheme a by-value or by-reference Credential Offer is

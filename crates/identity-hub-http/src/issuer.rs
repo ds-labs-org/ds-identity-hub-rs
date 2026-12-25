@@ -29,10 +29,14 @@
 //! across an `.await`.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 
 use base64::Engine;
+#[cfg(feature = "vc11")]
+use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use identity_hub_core::credential::CredentialFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -65,15 +69,22 @@ pub const MAX_FILTER_CRITERIA: usize = 16;
 /// large enough that a list does not by itself reveal much about who holds
 /// which credential.
 pub const STATUS_LIST_BITS: usize = 131_072;
-/// The one credential format this hub can sign today.
-pub const FORMAT_VC1_0_JWT: &str = "VC1_0_JWT";
 /// Default credential validity, seconds.
 pub const DEFAULT_VALIDITY_SECS: u64 = 3600;
 /// The JSON-LD context that defines `StatusList2021Entry` /
 /// `StatusList2021Credential`.
+#[cfg(feature = "vc11")]
 pub const STATUS_LIST_CONTEXT: &str = "https://w3id.org/vc/status-list/2021/v1";
-/// Path of the public revocation list (relative to the base URL).
-pub const STATUS_LIST_PATH: &str = "/statuslist/revocation";
+
+/// Path of the public revocation list for credentials of `format` (relative
+/// to the base URL).
+pub const fn status_list_path(format: CredentialFormat) -> &'static str {
+    match format {
+        #[cfg(feature = "vc11")]
+        CredentialFormat::Vc11Jwt => "/statuslist/revocation",
+        CredentialFormat::Vc20Jose => "/statuslist/bitstring",
+    }
+}
 
 /// A rule-level error, mapped by the admin API onto its HTTP status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +118,11 @@ impl std::fmt::Display for IssuerError {
 pub struct CredentialDefinition {
     pub id: String,
     pub credential_type: String,
-    pub format: String,
+    pub format: CredentialFormat,
+    /// The DCP profile alias of `format`, which is how EDC names it.
+    pub profile: &'static str,
+    /// Contexts defining the claims, after the data model's own.
+    pub additional_context: Vec<String>,
     pub validity: u64,
     pub json_schema_url: Option<String>,
     pub json_schema: Option<Value>,
@@ -126,6 +141,10 @@ pub struct CredentialDefinitionInput {
     pub credential_type: String,
     #[serde(default)]
     pub format: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub additional_context: Option<Vec<String>>,
     #[serde(default)]
     pub validity: Option<i64>,
     #[serde(default)]
@@ -150,6 +169,30 @@ fn valid_credential_type(value: &str) -> bool {
 }
 
 impl CredentialDefinitionInput {
+    /// The format `format` or `profile` names, if either is set.
+    pub fn requested_format(&self) -> Result<Option<CredentialFormat>, IssuerError> {
+        let mut requested = None;
+        for label in [&self.format, &self.profile].into_iter().flatten() {
+            let format = CredentialFormat::parse(label).ok_or_else(|| {
+                let supported: Vec<_> = CredentialFormat::ALL
+                    .iter()
+                    .map(|f| format!("{} ({})", f.name(), f.profile()))
+                    .collect();
+                IssuerError::Invalid(format!(
+                    "format '{label}' is not supported; this build supports {}",
+                    supported.join(", ")
+                ))
+            })?;
+            if requested.is_some_and(|other| other != format) {
+                return Err(IssuerError::Invalid(
+                    "format and profile name different formats".into(),
+                ));
+            }
+            requested = Some(format);
+        }
+        Ok(requested)
+    }
+
     /// Validates per the contract and builds the stored definition.
     pub fn into_definition(
         self,
@@ -164,10 +207,14 @@ impl CredentialDefinitionInput {
                 "credentialType must match ^[A-Za-z][A-Za-z0-9_.-]*$".into(),
             ));
         }
-        let format = self.format.unwrap_or_else(|| FORMAT_VC1_0_JWT.to_string());
-        if format != FORMAT_VC1_0_JWT {
+        let format = self.requested_format()?.unwrap_or_default();
+        let additional_context = self.additional_context.unwrap_or_default();
+        if let Some(wrong) = additional_context
+            .iter()
+            .find(|url| reqwest::Url::parse(url).is_err())
+        {
             return Err(IssuerError::Invalid(format!(
-                "format '{format}' is not supported; only {FORMAT_VC1_0_JWT}"
+                "additionalContext: '{wrong}' is not a URL"
             )));
         }
         let validity = match self.validity {
@@ -182,6 +229,8 @@ impl CredentialDefinitionInput {
             id: self.id,
             credential_type: self.credential_type,
             format,
+            profile: format.profile(),
+            additional_context,
             validity,
             json_schema_url: self.json_schema_url,
             json_schema: self.json_schema,
@@ -508,14 +557,17 @@ pub struct IssuedCredential {
     pub holder_id: String,
     pub holder_did: String,
     pub issuance_process_id: String,
-    pub format: String,
+    pub format: CredentialFormat,
     pub issued_at: u64,
     pub expires_at: u64,
     pub status: CredentialRecordStatus,
     pub status_list_index: usize,
 }
 
-/// A StatusList2021 revocation bitstring: bit `i` is the most significant
+/// The revocation bitstring behind both status lists (StatusList2021 and
+/// Bitstring Status List): a credential has one index whatever its format, so
+/// each list also has the revoked credentials of the other, at indexes none
+/// of its own refer to. Bit `i` is the most significant
 /// bit first of byte `i / 8`. Indexes are handed out sequentially; an index
 /// whose delivery failed goes back to a free list and is handed out again
 /// first (lowest first), so a holder whose Storage API always fails cannot
@@ -530,10 +582,10 @@ pub struct StatusList {
     bits: Vec<u8>,
     next_index: usize,
     free: std::collections::BTreeSet<usize>,
-    /// The last signed `StatusList2021Credential`, so the public, unauthenticated
-    /// endpoint does not gzip and ECDSA-sign on every hit; dropped whenever
-    /// a bit changes.
-    pub cached_jwt: Option<String>,
+    /// The last signed list credential of each format and until when to serve
+    /// it, so the public, unauthenticated endpoints do not gzip and ECDSA-sign
+    /// on every hit; dropped whenever a bit changes.
+    pub cached: BTreeMap<CredentialFormat, (String, u64)>,
 }
 
 impl Default for StatusList {
@@ -542,7 +594,7 @@ impl Default for StatusList {
             bits: vec![0; STATUS_LIST_BITS / 8],
             next_index: 0,
             free: Default::default(),
-            cached_jwt: None,
+            cached: BTreeMap::new(),
         }
     }
 }
@@ -572,7 +624,7 @@ impl StatusList {
         let mask = 0x80u8 >> (index % 8);
         if self.bits[index / 8] & mask == 0 {
             self.bits[index / 8] |= mask;
-            self.cached_jwt = None;
+            self.cached.clear();
         }
     }
 
@@ -580,8 +632,9 @@ impl StatusList {
         self.bits[index / 8] & (0x80u8 >> (index % 8)) != 0
     }
 
-    /// `encodedList`: GZIP of the bitstring, in base64 as StatusList2021 says.
-    pub fn encoded(&self) -> String {
+    /// `encodedList`: GZIP of the bitstring, in base64 as StatusList2021 says,
+    /// or in multibase base64url as Bitstring Status List does.
+    pub fn encoded(&self, format: CredentialFormat) -> String {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder
             .write_all(&self.bits)
@@ -589,7 +642,11 @@ impl StatusList {
         let gzipped = encoder
             .finish()
             .expect("finishing an in-memory gzip encoder cannot fail");
-        base64::engine::general_purpose::STANDARD.encode(gzipped)
+        match format {
+            #[cfg(feature = "vc11")]
+            CredentialFormat::Vc11Jwt => STANDARD.encode(gzipped),
+            CredentialFormat::Vc20Jose => format!("u{}", URL_SAFE_NO_PAD.encode(gzipped)),
+        }
     }
 }
 

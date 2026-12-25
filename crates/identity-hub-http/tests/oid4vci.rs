@@ -7,6 +7,8 @@
 //! Presentation API, with no extra step. The rest pin the issuer's and the
 //! wallet's rejection rules one at a time.
 
+mod common;
+
 use std::sync::Arc;
 
 use identity_hub_core::dcp_core::{self, b64_encode, now_secs};
@@ -186,7 +188,7 @@ async fn issuer_publishes_oid4vci_metadata_next_to_its_dcp_metadata() {
         json!(format!("{base}/oid4vci/nonce"))
     );
     let config = &oid4vci["credential_configurations_supported"][CONFIG_ID];
-    assert_eq!(config["format"], json!("jwt_vc_json"));
+    assert_eq!(config["format"], json!("vc+jwt"));
     assert_eq!(
         config["credential_definition"]["type"],
         json!(["VerifiableCredential", "MembershipCredential"])
@@ -239,9 +241,9 @@ async fn issuer_runs_the_pre_authorized_code_flow_for_a_did_web_holder() {
         .expect("jwt vc");
     let (_, _, payload) = dcp_core::decode_jws_unverified(vc).unwrap();
     assert_eq!(payload["iss"], json!(state.identity.own_did()));
-    assert_eq!(payload["sub"], json!(holder.own_did()));
+    assert_eq!(payload["credentialSubject"]["id"], json!(holder.own_did()));
     assert_eq!(
-        payload["vc"]["type"],
+        payload["type"],
         json!(["VerifiableCredential", "MembershipCredential"])
     );
     let issuer_key = state
@@ -268,7 +270,8 @@ async fn issuer_binds_a_jwk_proof_to_its_did_jwk() {
     let (_, _, payload) =
         dcp_core::decode_jws_unverified(body["credentials"][0]["credential"].as_str().unwrap())
             .unwrap();
-    assert!(payload["sub"].as_str().unwrap().starts_with("did:jwk:"));
+    let subject = payload["credentialSubject"]["id"].as_str().unwrap();
+    assert!(subject.starts_with("did:jwk:"));
 }
 
 #[tokio::test]
@@ -438,6 +441,19 @@ async fn redeem(wallet: &AppState, wallet_base: &str, body: Value) -> reqwest::R
         .expect("redeem request")
 }
 
+/// The payloads of the credentials `wallet` holds.
+fn stored_credentials(wallet: &AppState) -> Vec<Value> {
+    let batches = wallet.store.all();
+    let credentials = batches.iter().flat_map(|b| &b.credentials);
+    credentials
+        .map(|c| {
+            dcp_core::decode_jws_unverified(c.payload.as_str().unwrap())
+                .unwrap()
+                .2
+        })
+        .collect()
+}
+
 /// The point of running both protocols in one hub: the Credential Service
 /// redeems an OID4VCI offer from the Issuer Service (by reference, with a
 /// Transaction Code), then a DCP verifier gets that same credential back
@@ -498,13 +514,14 @@ async fn a_credential_redeemed_over_oid4vci_is_presented_over_dcp() {
         .json()
         .await
         .unwrap();
-    let (_, _, vp) =
-        dcp_core::decode_jws_unverified(presentation["presentation"][0].as_str().unwrap()).unwrap();
-    let vcs = vp["vp"]["verifiableCredential"].as_array().unwrap();
-    assert_eq!(vcs.len(), 1);
-    let (_, _, vc) = dcp_core::decode_jws_unverified(vcs[0].as_str().unwrap()).unwrap();
-    assert_eq!(vc["iss"], json!(issuer_did));
-    assert_eq!(vc["sub"], json!(wallet.identity.own_did()));
+    let presented = common::returned_markers(&presentation);
+    let stored = &stored_credentials(&wallet)[0];
+    assert_eq!(presented, [stored["id"].as_str().unwrap()]);
+    assert_eq!(stored["issuer"], json!(issuer_did));
+    assert_eq!(
+        stored["credentialSubject"]["id"],
+        json!(wallet.identity.own_did())
+    );
 }
 
 #[tokio::test]

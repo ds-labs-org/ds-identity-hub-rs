@@ -17,6 +17,8 @@
 //! `cargo test -p identity-hub-http --features trusted-issuers-registry`.
 #![cfg(feature = "trusted-issuers-registry")]
 
+mod common;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -189,20 +191,7 @@ fn bearer(caller: &ServiceIdentity) -> String {
 }
 
 fn credential(credential_type: &str, issuer: &ServiceIdentity) -> Value {
-    let now = dcp_core::now_secs();
-    let jws = sign(
-        issuer,
-        json!({
-            "iss": issuer.own_did(), "sub": AUD,
-            "vc": {
-                "@context": ["https://www.w3.org/2018/credentials/v1"],
-                "type": ["VerifiableCredential", credential_type],
-                "credentialSubject": {"id": AUD},
-            },
-            "iat": now, "nbf": now, "exp": now + 300,
-            "jti": uuid::Uuid::new_v4().to_string(),
-        }),
-    );
+    let jws = sign(issuer, common::vc2(issuer.own_did(), AUD, credential_type));
     json!({"credentialType": credential_type, "format": "jwt", "payload": jws})
 }
 

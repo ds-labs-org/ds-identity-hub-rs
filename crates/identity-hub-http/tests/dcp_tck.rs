@@ -79,7 +79,6 @@
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::path::{self, Path};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -89,7 +88,7 @@ use identity_hub_http::config::{Config, Mode};
 use regex::Regex;
 use testcontainers::core::logs::LogFrame;
 use testcontainers::core::logs::consumer::LogConsumer;
-use testcontainers::core::{ContainerPort, Host, IntoContainerPort, Mount, WaitFor};
+use testcontainers::core::{ContainerPort, Host, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{GenericImage, ImageExt};
 
@@ -278,9 +277,12 @@ const TCK_HOLDER_PID: &str = "bootstrap-correlation-id";
 /// named, documented `EXPECTED_FAILURES`-style list here and in
 /// `../../ARCHITECTURE.md` together - never to silently loosen this
 /// assertion.
-#[tokio::test]
-#[ignore = "needs Docker; run explicitly with `cargo test --test dcp_tck -- --ignored --nocapture`"]
-async fn dcp_tck_reports_full_credential_service_conformance() {
+///
+/// Since 2026-12-25 it runs once per DCP profile, one after the other: the
+/// ports above are fixed.
+async fn assert_full_credential_service_conformance(profile: &str) {
+    static PORTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _ports = PORTS.lock().await;
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -295,26 +297,22 @@ async fn dcp_tck_reports_full_credential_service_conformance() {
     .with_trusted_issuer_dids(vec![TCK_ISSUER_DID.to_string()])
     .with_known_holder_pids(vec![TCK_HOLDER_PID.to_string()]);
     let (_state, router) = identity_hub_http::build(config.clone());
-    tokio::spawn(async move {
+    let server = tokio::spawn(async move {
         let _ = identity_hub_http::serve(&config, router).await;
     });
     wait_for_port(SERVER_PORT).await;
 
     let reporter = TckReporter::default();
-    let properties_path = Path::new("tests/dcp.tck.properties");
-    let properties_path = path::absolute(properties_path)
-        .expect("dcp.tck.properties path resolves to an absolute path");
+    let properties = format!(
+        "{}\ndataspacetck.credential.profile={profile}\n",
+        include_str!("dcp.tck.properties")
+    );
 
-    let _tck = GenericImage::new("eclipsedataspacetck/dcp-tck-runtime", "latest")
+    let tck = GenericImage::new("eclipsedataspacetck/dcp-tck-runtime", "latest")
         .with_exposed_port(8083.tcp())
         .with_wait_for(WaitFor::message_on_stdout("Test run complete"))
         .with_mapped_port(TCK_CALLBACK_PORT, ContainerPort::Tcp(8083))
-        .with_mount(Mount::bind_mount(
-            properties_path
-                .to_str()
-                .expect("dcp.tck.properties path is valid UTF-8"),
-            "/etc/tck/config.properties",
-        ))
+        .with_copy_to("/etc/tck/config.properties", properties.into_bytes())
         // The TCK container both calls back into this host's own server
         // (this test's identity-hub instance) and, for its own self-hosted
         // DIDs, hairpins back through the host's published port - see this
@@ -326,10 +324,13 @@ async fn dcp_tck_reports_full_credential_service_conformance() {
         .expect("failed to start the dcp-tck-runtime container");
 
     let actual: BTreeSet<String> = reporter.failing_test_methods();
+    drop(tck);
+    server.abort();
+    let _ = server.await;
 
     assert!(
         actual.is_empty(),
-        "TCK reported real test failures on the Credential Service scope this \
+        "With profile {profile}, the TCK reported real test failures on the Credential Service scope this \
          bootstrap previously reached full conformance (54/54) on. This is a \
          real regression - fix it, or, if a specific gap is knowingly being \
          reintroduced and accepted, document it explicitly here and in \
@@ -338,6 +339,20 @@ async fn dcp_tck_reports_full_credential_service_conformance() {
          assertion just to make the test pass again. Actual failures reported \
          by the TCK this run: {actual:?}"
     );
+    reporter.assert_ran();
+}
+
+#[tokio::test]
+#[ignore = "needs Docker; run explicitly with `cargo test --test dcp_tck -- --ignored --nocapture`"]
+async fn dcp_tck_reports_full_conformance_with_vc_2_0() {
+    assert_full_credential_service_conformance("vc20-bssl/jwt").await;
+}
+
+#[cfg(feature = "vc11")]
+#[tokio::test]
+#[ignore = "needs Docker; run explicitly with `cargo test --test dcp_tck -- --ignored --nocapture`"]
+async fn dcp_tck_reports_full_conformance_with_vc_1_1() {
+    assert_full_credential_service_conformance("vc11-sl2021/jwt").await;
 }
 
 async fn wait_for_port(port: u16) {
@@ -381,6 +396,12 @@ impl LogConsumer for TckReporter {
 }
 
 impl TckReporter {
+    /// "No failures" must not be the result of a kit that ran nothing.
+    fn assert_ran(&self) {
+        let log = self.log.lock().expect("log lock poisoned");
+        assert_eq!(log.matches("] SUCCESSFUL: ").count(), 54, "tests passed");
+    }
+
     fn failing_test_methods(&self) -> BTreeSet<String> {
         let log = self.log.lock().expect("log lock poisoned").clone();
         TEST_METHOD_REGEX

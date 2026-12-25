@@ -854,7 +854,9 @@ including the first (wrong) fixes tried along the way).
     `"VC1_0_JWT"` and `"vc11-sl2021/jwt"` stay on the accepted path
     alongside this bootstrap's own Issuer Service's `"jwt"` label
     (`handlers::try_deliver_issued_credential`); narrowing to the literal
-    string `"jwt"` would have silently regressed the TCK.
+    string `"jwt"` would have silently regressed the TCK. *(2026-12-25: the
+    match is exact now, on a list of labels. The substring let a hub built
+    without VC 1.1 take a VC 2.0 credential labelled `vc11-sl2021/jwt`.)*
     `identity_hub_graph`'s store itself stays format-agnostic (its own
     `"ldp_vc"` unit test is untouched) — this is an HTTP-layer intake rule
     only, and nothing can reach the store through the Storage API with an
@@ -1152,7 +1154,7 @@ including the first (wrong) fixes tried along the way).
   Admin API. Since 2026-12-24 `attestations` and `mappings` fill the
   credential's subject (`src/issuer_config.rs`), as in EDC; until then it was
   just `{"id": <holder DID>}`, which EDC 1.0.0 refuses. `format` is
-  `VC1_0_JWT` only, and `jsonSchema`/`jsonSchemaUrl`/`rules` are stored and
+  `VC2_0_JOSE` or `VC1_0_JWT` (see "Credential formats"), and `jsonSchema`/`jsonSchemaUrl`/`rules` are stored and
   echoed, never evaluated. Differences with EDC: attestations are in the file
   only, not on the admin API; `static` is this hub's own; they are evaluated
   when the credential is made, not when it is requested, so that an operator
@@ -1250,11 +1252,11 @@ proof checks live in `identity-hub-core/src/oid4vci.rs`; routes in
   metadata at `/.well-known/oauth-authorization-server`). One configuration,
   `membership-credential` by default - one configuration per entry of the
   same credential catalog (`AppState::definitions`) the DCP Issuer Metadata
-  API serves, format `jwt_vc_json`, signed by the same
+  API serves, format `vc+jwt` (VC 2.0; OID4VCI 1.0 defines no identifier for
+  it and recommends the media type) or `jwt_vc_json` (VC 1.1), signed by the same
   `handlers::mint_credential` the DCP delivery path calls, so the two
-  protocols issue the same kind of credential - except that OID4VCI-issued
-  credentials carry no `credentialStatus`: they are not recorded as issued
-  credentials, so nothing could revoke them. Key proofs must be `typ: openid4vci-proof+jwt`, ES256, `aud`
+  protocols issue the same kind of credential, both recorded and
+  revocable. Key proofs must be `typ: openid4vci-proof+jwt`, ES256, `aud`
   equal to the issuer identifier, `iat` within 300 s (30 s skew), and carry a
   single-use `c_nonce` from `POST /oid4vci/nonce`. The holder key is either a
   `did:web` `kid` (resolved through `AppState::outbound`, exactly like DCP
@@ -1275,8 +1277,7 @@ proof checks live in `identity-hub-core/src/oid4vci.rs`; routes in
   by default, and `validation::verify_credential_proofs`) plus two
   wallet-specific ones: bound (`sub`) to this Credential Service's own DID,
   and not expired. It lands in the same `InMemoryCredentialStore` as DCP
-  deliveries (format `jwt_vc_json`, filed under its most specific
-  `vc.type`), so DCP's Presentation API discloses it under the usual scope
+  deliveries (filed under its most specific type), so DCP's Presentation API discloses it under the usual scope
   rules with no further step.
 - **Operator endpoints.** Neither spec defines how an issuer mints an offer
   or how a wallet is told to redeem one. `POST /oid4vci/offers` (Issuer
@@ -1295,7 +1296,7 @@ proof checks live in `identity-hub-core/src/oid4vci.rs`; routes in
   AS issuer, `kid` = the hub's DID URL) and puts the client_id in its key
   proofs' `iss`. `credential_identifiers` from the token response's
   `authorization_details` are used in place of the configuration id.
-  Credentials in a format other than `jwt_vc_json` (for example SD-JWT VC)
+  Credentials in a format other than those two (for example SD-JWT VC)
   are requested and received but not stored: the response lists them under
   `not_stored`, because DCP can only present JWT VCs.
 - **Credential Offer Endpoint (off by default).** `--oid4vci-offer-endpoint`
@@ -1328,7 +1329,30 @@ unreachable there); the CI job is its first run.
 
 Not done for OID4VCI: the Authorization Code flow, deferred and batch
 issuance, the Notification Endpoint, encrypted requests/responses, and
-storing formats other than `jwt_vc_json`.
+storing formats other than `vc+jwt` and `jwt_vc_json`.
+
+## Credential formats
+
+`CredentialFormat` (`identity-hub-core/src/credential.rs`) has one value per
+DCP profile, and `JwtCredential` reads the issuer, types, subject and validity
+of either, so that intake, presentation and the wallet have one code path.
+
+- **VC 2.0** (`vc20-bssl/jwt`, EDC's `VC2_0_JOSE`), the default. The JWT payload
+  is the credential, with `typ: vc+jwt`. A presentation is a `typ: vp+jwt` JWT
+  whose payload is the presentation and holds each credential as an
+  `EnvelopedVerifiableCredential`. EDC's hub signs that once more, inside an
+  `EnvelopedVerifiablePresentation`, by default; this hub doesn't, because the
+  DCP TCK reads the plain one only and EDC 1.0.0 reads both. EDC before 1.0 may
+  not.
+- **VC 1.1** (`vc11-sl2021/jwt`, `VC1_0_JWT`): the credential is the `vc` claim.
+  All of it is behind the `vc11` feature, on by default.
+- **One presentation per data model**, as DCP's profiles require. With nothing
+  to present, `presentation` is an empty array, as in EDC.
+- **A label may not contradict the payload.** The delivery `format` is the
+  profile's alias, as in EDC (it was `jwt` until 2026-12-25). `jwt`,
+  `jwt_vc_json` and `vc+jwt` are accepted too.
+
+Tests: `tests/vc_data_model_2.rs`, and the DCP TCK once per profile.
 
 ## Issuer Admin API
 
@@ -1372,10 +1396,12 @@ What is real:
   maps them onto RECEIVED/ISSUED/REJECTED.
 - **Issued credentials and revocation.** Each successfully delivered VC
   gets a record and a sequential, never-reused index in a 131072-bit
-  StatusList2021 list; the VC carries the matching `StatusList2021Entry`.
-  `GET /statuslist/revocation` (public API) serves the list as a JWT
-  `StatusList2021Credential` signed with the issuer key, cached until the
-  next revocation.
+  list; the VC carries the matching entry. The one list is served in both
+  shapes on the public API, as a JWT signed with the issuer key:
+  `GET /statuslist/bitstring` (a `BitstringStatusListCredential`, valid 24 h,
+  signed again after 12 h) for VC 2.0 and `GET /statuslist/revocation` (a
+  `StatusList2021Credential`) for VC 1.1. Each is cached until the next
+  revocation.
 
 Bounded like everything else reachable from outside:
 
@@ -1463,8 +1489,7 @@ Simplified or not implemented:
   in response.
 - **Key rotation**, described non-normatively by the spec
   (`credential.issuance.protocol.md`, "Key Rotation and Revocation").
-  Credential revocation is implemented (StatusList2021, see "Issuer Admin
-  API").
+  Credential revocation is implemented (see "Issuer Admin API").
 - **Presentation Exchange `presentationDefinition` support** — genuinely
   rejected with `501 Not Implemented` rather than silently accepted or
   faked (see "What's implemented").
@@ -1472,13 +1497,9 @@ Simplified or not implemented:
 
 ## DCP TCK conformance snapshot
 
-**Profile and known gap (2026-12-24): the 54/54 below is for the VC 1.1 profile
-only.** The kit's December 2026 images issue VC Data Model 2.0 credentials by
-default (`vc20-bssl/jwt`), which this Credential Service does not support: with
-that default, 19 of the 54 cases fail. `tests/dcp.tck.properties` therefore sets
-`dataspacetck.credential.profile=vc11-sl2021/jwt`, with which the same images
-pass 54/54. VC 2.0 support is missing, not waived: when it is added, the kit
-should run once with each profile.
+**Both profiles pass 54/54 (2026-12-25).** `tests/dcp_tck.rs` runs the kit once
+with `vc20-bssl/jwt`, the default of its December 2026 images, and once with
+`vc11-sl2021/jwt`. The runs described below were all with the latter.
 
 **Run against a real, locally running `eclipsedataspacetck/dcp-tck-runtime:latest`
 container — 2026-09-20, final result: full conformance, 54/54.** Eight
@@ -1762,7 +1783,7 @@ ds-identity-hub-rs/
                             non-empty/catalog checks.
         handlers.rs         All public HTTP routes for both modes,
                             including issuance delivery and the
-                            StatusList2021 endpoint.
+                            revocation list endpoints.
         issuer.rs           Issuer governance state: credential catalog,
                             holder registry, issuance-process/issued-
                             credential records, status list, QuerySpec.
@@ -1779,7 +1800,7 @@ ds-identity-hub-rs/
         issuer_admin_api.rs      Issuer Admin API contract, approval flow,
                                   StatusList2021 revocation (real HTTP, no
                                   Docker/TCK needed).
-        dcp.tck.properties       TCK config, bind-mounted into the container.
+        dcp.tck.properties       TCK config, copied into the container.
         storage_offer_auth.rs    Storage/Offer API authorization rejection
                                   cases (real HTTP, no Docker/TCK needed).
         si_token_validation.rs   iss==sub/nbf/capabilityInvocation/jti-replay

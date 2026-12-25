@@ -37,6 +37,8 @@
 //! requests both types back gets both, including one it was never
 //! authorized to read.
 
+mod common;
+
 use std::sync::Arc;
 
 use identity_hub_core::identity::ServiceIdentity;
@@ -111,7 +113,7 @@ fn sign(identity: &ServiceIdentity, payload: Value) -> String {
 fn container(credential_type: &str, marker: &str) -> CredentialContainer {
     CredentialContainer {
         credential_type: credential_type.to_string(),
-        payload: json!(marker),
+        payload: json!(common::marked_credential(marker)),
         format: "jwt".to_string(),
     }
 }
@@ -206,33 +208,9 @@ async fn query(base: &str, bearer: &str, scope: &[&str]) -> reqwest::Response {
         .expect("presentation query request completes")
 }
 
-/// Extracts the set of `type` entries (minus the boilerplate
-/// `"VerifiableCredential"` marker every VC carries) actually present in a
-/// `PresentationResponseMessage`'s wrapped VP - here, simply which of our
-/// two marker payload strings appear, since this bootstrap's
-/// `build_presentation` copies each stored container's `payload` verbatim
-/// into `vp.verifiableCredential` (see `handlers::build_presentation`).
+/// The markers of the returned credentials.
 async fn returned_markers(response: reqwest::Response) -> Vec<String> {
-    let body: Value = response.json().await.expect("valid JSON response body");
-    let presentation = body["presentation"]
-        .as_array()
-        .expect("presentation array")
-        .clone();
-    assert_eq!(
-        presentation.len(),
-        1,
-        "this bootstrap always wraps every matched credential in one VP"
-    );
-    let vp_jws = presentation[0]
-        .as_str()
-        .expect("presentation entry is a JWS string");
-    let (_, _, vp_payload) = dcp_core::decode_jws_unverified(vp_jws).expect("valid VP JWS");
-    vp_payload["vp"]["verifiableCredential"]
-        .as_array()
-        .expect("verifiableCredential array")
-        .iter()
-        .map(|v| v.as_str().expect("marker payload is a string").to_string())
-        .collect()
+    common::returned_markers(&response.json().await.expect("valid JSON response body"))
 }
 
 /// RED (before this module's fix): a caller whose nested access token

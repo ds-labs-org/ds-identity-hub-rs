@@ -10,6 +10,7 @@
 //! See `../../ARCHITECTURE.md` for what this bootstrap implements, stubs,
 //! and leaves out of scope.
 
+pub mod credential;
 pub mod identity;
 pub mod keys;
 pub mod messages;
