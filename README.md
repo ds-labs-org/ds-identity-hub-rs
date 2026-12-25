@@ -130,9 +130,7 @@ identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
 
 (or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
 per running hub. Back up the vault and the key file separately: together they
-give the private keys, and without the key file the identities are lost. All
-records are read before the hub serves anything, so starting takes longer the
-more there are.
+give the private keys, and without the key file the identities are lost.
 
 **Restoring a backup undoes the revocations made since**: revoke those
 credentials again. If a change can't be saved (a full disk), the hub answers

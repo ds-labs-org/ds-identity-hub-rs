@@ -1204,8 +1204,11 @@ earlier ones impossible to revoke, and gave their list indexes to others.
 
 `identity_hub_core::records` has the interface: a `Vault` is a `KeyStore` that
 also gives the `RecordStore` of a DID. All records are read once, at startup,
-before anything is served, so starting takes longer the more there are; the hub
-then works in memory (`identity-hub-http`'s `persistence.rs`).
+before anything is served; the hub then works in memory (`identity-hub-http`'s
+`persistence.rs`). The vault's tables are compacted first, which rewrites them:
+reading is slow otherwise. For a full list (131,072 records of some 500 bytes) that
+all takes 0.7 s, measured on one machine in a release build, and needs some 75 MB
+free for a moment. Without the space, starting is only slower.
 
 Decisions:
 
