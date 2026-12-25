@@ -335,8 +335,9 @@ API stores them, unevaluated.
 Without a file, the hub issues a `MembershipCredential` with
 `membership.status` `Active`
 ([`default-issuer-config.json`](crates/identity-hub-http/src/default-issuer-config.json)).
-The admin API changes the definitions until the next restart, and can only use
-attestations that are in the file.
+The admin API changes the definitions, until the next restart or, with a vault,
+for good: they then win over the file. It can only use attestations that are in
+the file.
 
 ### VC 2.0 and VC 1.1
 

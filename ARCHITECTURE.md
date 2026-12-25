@@ -1205,10 +1205,7 @@ earlier ones impossible to revoke, and gave their list indexes to others.
 `identity_hub_core::records` has the interface: a `Vault` is a `KeyStore` that
 also gives the `RecordStore` of a DID. All records are read once, at startup,
 before anything is served; the hub then works in memory (`identity-hub-http`'s
-`persistence.rs`). The vault's tables are compacted first, which rewrites them:
-reading is slow otherwise. For a full list (131,072 records of some 500 bytes) that
-all takes 0.7 s, measured on one machine in a release build, and needs some 75 MB
-free for a moment. Without the space, starting is only slower.
+`persistence.rs`). So starting takes longer the more records there are.
 
 Decisions:
 
@@ -1253,6 +1250,9 @@ Limits:
 - **Restoring a backup undoes the revocations made since**, and frees the
   indexes given since. The vault can't detect it. Take a backup after each
   revocation, or revoke again after restoring.
+- **A clock far ahead deletes records too early**, by more than the retention
+  past a credential's expiry. Once the clock is right again, a revoked one is
+  valid again and can't be revoked. Keep the clock synchronized.
 - OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
   at most, and an offer not yet redeemed has to be made again. Nor is
   the cache of `jti` values already seen.

@@ -123,10 +123,6 @@ impl Vault for OxnativeVault {
             prefix: [RECORDS, did.as_bytes(), b"\0"].concat(),
             rows: Mutex::default(),
         };
-        // Reads are 10 to 20 times slower from tables that were never compacted:
-        // fjall can't always cache their filter, and then reads all of it for
-        // each key. Only speed is lost if this fails: damage is refused below.
-        let _ = self.db.compact(&self.keys);
         let mut rows = Rows::default();
         for table in Table::ALL {
             let mut records = Vec::new();
