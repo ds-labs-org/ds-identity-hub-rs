@@ -274,12 +274,29 @@ impl FakeHolder {
 
     /// `storage_status` lets a test make the Storage API refuse delivery.
     async fn spawn_with_storage_status(segment: &str, storage_status: AxumStatus) -> Self {
+        Self::spawn_with_storage(segment, storage_status, None).await
+    }
+
+    /// A holder whose Storage API can't be connected to: nothing listens on
+    /// port 1.
+    async fn spawn_unreachable(segment: &str) -> Self {
+        Self::spawn_with_storage(segment, AxumStatus::OK, Some("http://127.0.0.1:1")).await
+    }
+
+    /// `endpoint` is what its DID document says, if not its own Storage API.
+    async fn spawn_with_storage(
+        segment: &str,
+        storage_status: AxumStatus,
+        endpoint: Option<&str>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind an ephemeral port for the fake holder");
         let addr: SocketAddr = listener.local_addr().expect("local addr");
         let identity = ServiceIdentity::new(&format!("127.0.0.1:{}", addr.port()), segment);
-        let doc = identity.did_document(&[("CredentialService", &format!("http://{addr}"))]);
+        let own_endpoint = format!("http://{addr}");
+        let endpoint = endpoint.unwrap_or(&own_endpoint);
+        let doc = identity.did_document(&[("CredentialService", endpoint)]);
         let received = Arc::new(Mutex::new(Vec::new()));
         let sink = received.clone();
         let app = Router::new()
@@ -1472,10 +1489,9 @@ async fn failed_delivery_is_errored_and_maps_to_dcp_rejected() {
         hub.dcp_status(&process_id).await["status"],
         json!("REJECTED")
     );
-    assert!(
-        hub.query("credentials", json!({})).await.is_empty(),
-        "only successfully delivered credentials are recorded"
-    );
+    let credentials = hub.query("credentials", json!({})).await;
+    assert_eq!(credentials.len(), 1, "the holder may have it");
+    assert_eq!(credentials[0]["deliveryConfirmed"], json!(false));
 
     let (status, _) = hub.get("/issuanceprocesses/does-not-exist").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -1556,9 +1572,10 @@ async fn status_list_bit(hub: &Hub, index: usize) -> bool {
 // ---- review findings (2026-10-14 adversarial review) ----
 
 /// A failed delivery (and every duplicate id in one request) used to
-/// allocate status-list indexes that never got a record, so a `did:web`
-/// holder whose Storage API always fails could exhaust the list. Duplicate
-/// ids are now deduplicated and a failed delivery's indexes are reused.
+/// allocate status-list indexes that never got a record, so they were lost for
+/// good. Duplicate ids are now deduplicated, and an index is taken only as long
+/// as a credential has a record: none if it was not sent, and one if the holder
+/// may have it, whatever it answered.
 #[tokio::test]
 async fn failed_delivery_must_not_burn_status_list_indexes() {
     let hub = spawn_hub(HolderApproval::Auto).await;
@@ -1573,6 +1590,17 @@ async fn failed_delivery_must_not_burn_status_list_indexes() {
         json!(["membership-credential"]),
         "duplicate ids are deduplicated"
     );
+    let taken = || hub.state.issued.lock().unwrap().status_list.taken();
+    assert_eq!(hub.query("credentials", json!({})).await.len(), 1);
+    assert_eq!(taken(), 1, "one index, that of the record");
+
+    let unreachable = FakeHolder::spawn_unreachable("unreachable").await;
+    let response = hub
+        .request_credentials(&unreachable, "pid-none", &["membership-credential"])
+        .await;
+    hub.wait_for_process_state(&Hub::process_id(&response), "ERRORED")
+        .await;
+    assert_eq!(taken(), 1, "a credential not sent gives its index back");
 
     let good = FakeHolder::spawn("good").await;
     let response = hub
@@ -1580,13 +1608,8 @@ async fn failed_delivery_must_not_burn_status_list_indexes() {
         .await;
     let pid = Hub::process_id(&response);
     hub.wait_for_process_state(&pid, "DELIVERED").await;
-    let records = hub.query("credentials", json!({})).await;
-    assert_eq!(records.len(), 1);
-    assert_eq!(
-        hub.state.issued.lock().unwrap().status_list.taken(),
-        1,
-        "the ERRORED request (no record) must give its index back"
-    );
+    assert_eq!(hub.query("credentials", json!({})).await.len(), 2);
+    assert_eq!(taken(), 2);
 }
 
 #[tokio::test]
@@ -1881,4 +1904,32 @@ async fn a_rejected_holder_cannot_redeem_an_oid4vci_offer() {
         "{error}"
     );
     assert_eq!(hub.query("credentials", json!({})).await.len(), 1);
+}
+
+/// A rejection is either seen by the redemption or waits until the credential
+/// has its record, so that the operator can revoke it.
+#[cfg(feature = "oid4vci")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejection_cannot_slip_into_an_oid4vci_redemption() {
+    let hub = spawn_hub(HolderApproval::Auto).await;
+    let holder = FakeHolder::spawn("racing-oid4vci-holder").await;
+    let state = hub.state.clone();
+    let (locked, is_locked) = std::sync::mpsc::channel();
+    // Stops the redemption once it has the requests, just before it records.
+    let checked = std::thread::spawn(move || {
+        let _issued = state.issued.lock().unwrap();
+        locked.send(()).unwrap();
+        let deadline = std::time::Instant::now() + DELIVERY_BUDGET;
+        while state.requests.try_lock().is_ok() {
+            assert!(std::time::Instant::now() < deadline, "never recorded");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        state.holders.try_lock().is_err()
+    });
+    is_locked.recv().unwrap();
+    assert_eq!(redeem_oid4vci(&hub, &holder).await.status(), StatusCode::OK);
+    assert!(
+        checked.join().unwrap(),
+        "the holder can be rejected between the check and the record"
+    );
 }
