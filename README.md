@@ -323,12 +323,14 @@ the directory `CONFIG_STORE_PATH`, the secrets encrypted with the key in
 two variables (and `RUST_LOG`) are the only ones the hub reads when it starts.
 
 - `identity-hub config import` keeps the settings given as variables, removes
-  those given empty and leaves the others. It keeps nothing if the hub could not
-  start with the result. A running hub uses it from its next start.
+  those given empty and leaves the others. It changes nothing if the result is not
+  valid; the vault and its key file are only looked at when the hub starts. A
+  running hub uses it from its next start.
 - `identity-hub config show` prints them; of a secret, only that it is set.
 
 A hub without settings does not start, nor one that is given a variable of the
-table with another value than the kept one: it would be ignored.
+table with another value than the kept one, even an empty one: it would be
+ignored.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -358,7 +360,8 @@ table with another value than the kept one: it would be ignored.
 | `IDENTITY_HUB_ADMIN_BIND` | `127.0.0.1:8182` | address of the admin API |
 | `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID` | `issuer` | the one `{pc}` the admin API answers to |
 
-Lists are separated by commas. Of the settings that name files, the content is
+Lists are separated by commas, and spaces around a value are dropped. The paths of
+the vault must be absolute. Of the settings that name files, the content is
 kept: import again when a file changes. The vault's key file is read at each
 start. A build refuses the settings of a feature it is without.
 

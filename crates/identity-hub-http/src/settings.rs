@@ -18,6 +18,7 @@ use contreforts_config::{
 use contreforts_declaration::ConnectorValidator;
 
 use crate::config::Startup;
+use crate::issuer_config::IssuerConfig;
 
 const PATH: &str = "CONFIG_STORE_PATH";
 const KEY_FILE: &str = "CONFIG_STORE_KEY_FILE";
@@ -118,8 +119,11 @@ impl Settings {
             .iter()
             .map(|(name, v)| (field(name), Some(v.clone()).filter(|v| !v.is_empty())))
             .collect();
-        self.with_graph(|graph| {
-            graph.set_declared_connector(Scope::Installation, KIND, None, &patch, &[], &[])
+        // The validator logs the values it checks, secrets too.
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            self.with_graph(|graph| {
+                graph.set_declared_connector(Scope::Installation, KIND, None, &patch, &[], &[])
+            })
         })
     }
 }
@@ -170,23 +174,27 @@ fn missing_feature(name: &str) -> Option<&'static str> {
 /// What to keep for a variable set to `given`.
 fn content(name: &str, given: &str) -> anyhow::Result<String> {
     let read = |path: &str| {
-        let text = std::fs::read_to_string(path).with_context(|| format!("{name}: {path}"))?;
-        anyhow::ensure!(!text.trim().is_empty(), "{name}: {path} is empty");
-        Ok(text.trim().to_string())
+        let bytes = std::fs::read(path).with_context(|| format!("{name}: {path}"))?;
+        anyhow::ensure!(!bytes.trim_ascii().is_empty(), "{name}: {path} is empty");
+        anyhow::Ok(bytes)
     };
     match name {
         _ if given.is_empty() => Ok(String::new()),
         ISSUER_CONFIG => {
-            let json: serde_json::Value =
-                serde_json::from_str(&read(given)?).with_context(|| format!("{name}: {given}"))?;
+            let json = String::from_utf8(read(given)?)?;
+            // As it is, since reading it as any JSON would hide a repeated field.
+            IssuerConfig::parse(&json).map_err(|e| anyhow::anyhow!("{name}: {given}: {e}"))?;
+            let json: serde_json::Value = serde_json::from_str(&json)?;
             Ok(json.to_string())
         }
         ROOT_CERTS => {
-            let files: Vec<_> = crate::config::list(given)
-                .iter()
-                .map(|path| read(path))
-                .collect::<Result<_, _>>()?;
-            Ok(files.join("\n"))
+            let mut pem = String::new();
+            for path in crate::config::list(given).with_context(|| name.to_string())? {
+                // Only the comments can have something else than ASCII.
+                pem.push_str(&String::from_utf8_lossy(&read(&path)?));
+                pem.push('\n');
+            }
+            Ok(pem.trim().to_string())
         }
         _ => Ok(given.to_string()),
     }
@@ -200,7 +208,11 @@ pub fn load(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
     let kept = Settings::from_env(&env)?.read()?;
     // A wrong path, say.
     anyhow::ensure!(!kept.is_empty(), "{PATH} has no settings: {IMPORT}");
-    let given = NAMES.iter().filter_map(|n| Some((*n, value(&env, n)?)));
+    let given = NAMES
+        .iter()
+        .filter_map(|n| Some((*n, env(n)?.trim().to_string())));
+    // An empty one says that there is no such setting.
+    let given = given.filter(|(name, v)| !v.is_empty() || kept.contains_key(name));
     let (same, other): (Vec<_>, Vec<_>) =
         given.partition(|(name, v)| content(name, v).is_ok_and(|v| kept.get(name) == Some(&v)));
     let names = |of: Vec<(&'static str, String)>| {
@@ -220,8 +232,8 @@ pub fn load(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
 }
 
 /// Keeps the settings given as variables, removes those given empty, and leaves
-/// the others as they are. Returns the names of those given.
-pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Vec<&'static str>> {
+/// the others as they are. Returns the names of those kept and those removed.
+pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<[Vec<&'static str>; 2]> {
     let mut given = Values::new();
     for name in NAMES {
         if let Some(value) = env(name) {
@@ -234,7 +246,8 @@ pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Vec<&'stat
         NAMES.join(", ")
     );
     Settings::from_env(&env)?.change(&given)?;
-    Ok(given.into_keys().collect())
+    let (removed, kept) = given.keys().partition(|name| given[*name].is_empty());
+    Ok([kept, removed])
 }
 
 /// The settings kept, one `NAME=value` a line, without the secrets. In a value,
@@ -246,6 +259,11 @@ pub fn show(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
         false => format!("{name}={}\n", value.replace('\n', "\\n")),
     };
     Ok(kept.into_iter().map(line).collect())
+}
+
+/// Whether the variable `name` is one that this module reads.
+pub fn is_read(name: &str) -> bool {
+    [PATH, KEY_FILE].contains(&name) || NAMES.contains(&name)
 }
 
 /// Whether the variable `name` looks like a setting but isn't one.
@@ -352,7 +370,10 @@ mod tests {
                  "credentialDefinitions": [{"id": "of-the-file", "credentialType": "T",
                    "attestations": ["h"], "mappings": [{"input": "a", "output": "credentialSubject.a"}]}] }"#,
         );
-        let roots = [env.file("a.pem", ROOT), env.file("b.pem", ROOT)].join(", ");
+        let commented = [b"Autorit\xe9 de test\n", ROOT.as_bytes()].concat();
+        let commented_path = env.file("b.pem", "");
+        std::fs::write(&commented_path, commented).unwrap();
+        let roots = [env.file("a.pem", ROOT), commented_path].join(", ");
         let all = [
             ("MODE", "issuer-service"),
             ("BIND", "127.0.0.1:1"),
@@ -384,7 +405,7 @@ mod tests {
         let (known, unknown): (Vec<_>, Vec<_>) = all
             .into_iter()
             .partition(|(name, _)| missing_feature(&format!("{PREFIX}{name}")).is_none());
-        assert_eq!(import(env.with(&known)).unwrap().len(), known.len());
+        assert_eq!(import(env.with(&known)).unwrap()[0].len(), known.len());
         for setting in unknown {
             let refused = error(import(env.with(&[setting])));
             assert!(refused.contains("a build with the feature"), "{refused}");
@@ -457,7 +478,9 @@ mod tests {
         let env = Env::new();
         import(env.with(&MINIMUM)).unwrap();
         import(env.with(&[("DID_HOST", "a"), ("ADMIN_TOKEN", "t")])).unwrap();
-        import(env.with(&[("DID_HOST", " b "), ("ADMIN_TOKEN", "")])).unwrap();
+        let imported = import(env.with(&[("DID_HOST", " b "), ("ADMIN_TOKEN", "")])).unwrap();
+        let [kept, removed] = [["IDENTITY_HUB_DID_HOST"], ["IDENTITY_HUB_ADMIN_TOKEN"]];
+        assert_eq!(imported, [kept, removed]);
         let config = load(env.with(&[])).unwrap().config;
         assert_eq!(config.did_host, "b");
         assert_eq!(config.admin_token, None);
@@ -471,6 +494,8 @@ mod tests {
         assert!(error(import(env.with(&MINIMUM[1..]))).contains("MODE"));
         import(env.with(&MINIMUM)).unwrap();
         let bad = env.file("bad", "{}");
+        let definitions = r#""credentialDefinitions": []"#;
+        let twice = env.file("twice", &format!("{{{definitions}, {definitions}}}"));
         let empty = env.file("empty", "\n");
         let rotten = ROOT.replacen("MII", "AAA", 1);
         let rotten = env.file("rotten.pem", &rotten);
@@ -488,9 +513,13 @@ mod tests {
             ("CREDENTIAL_RETENTION_DAYS", "0"),
             ("VAULT_PATH", "/v"),
             ("VAULT_KEY_FILE", "/k"),
+            ("KNOWN_HOLDER_PIDS", ","),
+            ("TRUSTED_ISSUER_DIDS", " , "),
             ("ISSUER_CONFIG", "/nowhere"),
+            ("ISSUER_CONFIG", &twice),
             ("ISSUER_CONFIG", &bad),
             ("ISSUER_CONFIG", &empty),
+            ("EXTRA_ROOT_CERTS", ","),
             ("EXTRA_ROOT_CERTS", &bad),
             ("EXTRA_ROOT_CERTS", &empty),
             ("EXTRA_ROOT_CERTS", &rotten),
@@ -514,6 +543,10 @@ mod tests {
         import(env.with(&MINIMUM)).unwrap();
         assert!(load(env.with(&MINIMUM)).is_ok());
         assert!(load(env.with(&[("DID_HOST", "")])).is_ok());
+        // Before, it meant to have no admin API.
+        import(env.with(&[("ADMIN_TOKEN", "t")])).unwrap();
+        let refused = error(load(env.with(&[("ADMIN_TOKEN", "")])));
+        assert!(refused.starts_with("IDENTITY_HUB_ADMIN_TOKEN set"));
         let refused = error(load(env.with(&[
             MINIMUM[0],
             ("STS_CLIENT_SECRET", "0ther"),
@@ -522,6 +555,16 @@ mod tests {
         let names = "IDENTITY_HUB_STS_CLIENT_SECRET, IDENTITY_HUB_ISSUER_CONFIG set";
         assert!(refused.starts_with(names), "{refused}");
         assert!(!refused.contains("s3cret") && !refused.contains("0ther"));
+    }
+
+    /// Elsewhere it would be another vault, so another identity.
+    #[cfg(feature = "vault-oxnative")]
+    #[test]
+    fn the_vault_does_not_depend_on_where_the_hub_starts() {
+        for (vault, key) in [("v", "/k"), ("/v", "k")] {
+            let settings = [("VAULT_PATH", vault), ("VAULT_KEY_FILE", key)];
+            assert!(error(started(&settings)).contains("absolute"));
+        }
     }
 
     #[test]

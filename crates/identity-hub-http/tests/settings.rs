@@ -49,11 +49,14 @@ async fn it_starts_with_the_settings_that_were_imported() {
             ("IDENTITY_HUB_ADMIN_TOKEN", TOKEN),
             ("IDENTITY_HUB_ISSUER_CONFIG", &file),
             ("IDENTITY_HUB_TRUSTED_ISSUER_DID", "did:web:typo"),
+            ("IDENTITY_HUB_HOLDER_APPROVAL", ""),
+            ("RUST_LOG", "trace"),
         ],
     );
     let (said, warned) = (text(&imported.stdout), text(&imported.stderr));
     assert!(imported.status.success(), "{warned}");
     assert!(warned.contains("not settings: IDENTITY_HUB_TRUSTED_ISSUER_DID\n"));
+    assert!(said.contains("removed: IDENTITY_HUB_HOLDER_APPROVAL\n"));
     let shown = text(&place.run(&["config", "show"], &[]).stdout);
     assert!(shown.contains("IDENTITY_HUB_DID_HOST=hub.example"));
     let all = [shown, said, warned].concat();
@@ -101,6 +104,22 @@ async fn the_vault_it_was_told_of_keeps_its_keys() {
     }
     assert!(keys[0][0]["publicKeyJwk"].is_object(), "{keys:?}");
     assert_eq!(keys[0], keys[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_secret_that_is_not_text_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let place = Place::new();
+    let mut import = place.command(
+        &["config", "import"],
+        &[("IDENTITY_HUB_MODE", "issuer-service")],
+    );
+    let bytes = std::ffi::OsStr::from_bytes(b"\xff\xfe\xfd\xfc");
+    let refused = import.env("IDENTITY_HUB_STS_CLIENT_SECRET", bytes).output();
+    let refused = refused.unwrap();
+    assert!(!refused.status.success());
+    assert!(text(&refused.stderr).contains("IDENTITY_HUB_STS_CLIENT_SECRET is not"));
 }
 
 /// Neither what it was started with before, nor a variable, is ignored.

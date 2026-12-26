@@ -465,7 +465,7 @@ including the first (wrong) fixes tried along the way).
 
 ## What's simplified or stubbed
 
-(The dated entries name the command-line options of their time. Since 2026-12-26
+(The dated entries name the command-line options, and tests of them, of their time. Since 2026-12-26
 they are settings: see "Where the settings are".)
 
 - **Real per-request authorization on the Storage API and Credential Offer
@@ -1974,10 +1974,6 @@ ds-identity-hub-rs/
         main.rs             `identity-hub`, `identity-hub config import|show`;
                             also runs the one-off Contreforts round-trip
                             proof at startup (Credential Service mode).
-                            Its own `#[cfg(test)] mod cli_scheme_switch_tests`
-                            (in-binary, not under `tests/`) covers the
-                            `--insecure-http` off-switch (2026-09-20
-                            security audit, MEDIUM).
       tests/
         dcp_tck.rs               Real dcp-tck-runtime conformance test.
         issuer_admin_api.rs      Issuer Admin API contract, approval flow,

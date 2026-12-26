@@ -1,6 +1,8 @@
 //! `identity-hub`: starts the hub, or changes its settings. See
 //! `../../../README.md` and `../../../ARCHITECTURE.md`.
 
+use std::collections::BTreeMap;
+
 use identity_hub_core::keys::EphemeralKeys;
 use identity_hub_core::records::Vault;
 use identity_hub_http::config::{Startup, VaultFiles};
@@ -15,8 +17,22 @@ const USAGE: &str = "usage: identity-hub                 start
 There are no options any more: `--did-host H` is the setting IDENTITY_HUB_DID_HOST=H,
 and `credential-service` or `issuer-service` is IDENTITY_HUB_MODE. See README.md, \"Settings\".";
 
-fn variable(name: &str) -> Option<String> {
-    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+/// The variables that are, or look like, settings.
+fn variables() -> anyhow::Result<BTreeMap<String, String>> {
+    let mut variables = BTreeMap::new();
+    for (name, value) in std::env::vars_os() {
+        let Ok(name) = name.into_string() else {
+            continue;
+        };
+        if settings::is_read(&name) || settings::is_unknown(&name) {
+            // A secret of random bytes would lose most of them.
+            let Ok(value) = value.into_string() else {
+                anyhow::bail!("{name} is not valid UTF-8");
+            };
+            variables.insert(name, value);
+        }
+    }
+    Ok(variables)
 }
 
 #[cfg(feature = "vault-oxnative")]
@@ -55,13 +71,20 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    let variables = variables()?;
+    let variable = |name: &str| variables.get(name).cloned();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => {}
         ["config", "import"] => {
-            let names = settings::import(variable)?;
-            println!("kept: {}", names.join(", "));
-            let given = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
-            let unknown: Vec<_> = given.filter(|name| settings::is_unknown(name)).collect();
+            let [kept, removed] = settings::import(variable)?;
+            if !kept.is_empty() {
+                println!("kept: {}", kept.join(", "));
+            }
+            if !removed.is_empty() {
+                println!("removed: {}", removed.join(", "));
+            }
+            let names = variables.keys().map(String::as_str);
+            let unknown: Vec<_> = names.filter(|name| settings::is_unknown(name)).collect();
             if !unknown.is_empty() {
                 eprintln!("ignored, not settings: {}", unknown.join(", "));
             }

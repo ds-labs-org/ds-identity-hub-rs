@@ -219,10 +219,13 @@ pub struct VaultFiles {
     pub key_file: PathBuf,
 }
 
-/// The values of a comma-separated list.
-pub(crate) fn list(value: &str) -> Vec<String> {
-    let values = value.split(',').map(str::trim);
-    values.filter(|v| !v.is_empty()).map(String::from).collect()
+/// The values of a comma-separated list, which has at least one: no list often
+/// means no restriction.
+pub(crate) fn list(value: &str) -> anyhow::Result<Vec<String>> {
+    let values = value.split(',').map(str::trim).filter(|v| !v.is_empty());
+    let values: Vec<_> = values.map(String::from).collect();
+    anyhow::ensure!(!values.is_empty(), "'{value}' lists nothing");
+    Ok(values)
 }
 
 impl Startup {
@@ -243,7 +246,10 @@ impl Startup {
                     .map_err(|e| anyhow::anyhow!("IDENTITY_HUB_{name} '{v}': {e}"))
             })
         }
-        let list = |name: &str| get(name).map(|v| list(&v)).unwrap_or_default();
+        let list = |name: &str| {
+            let values = get(name).map_or(Ok(Vec::new()), |v| list(&v));
+            values.with_context(|| format!("IDENTITY_HUB_{name}"))
+        };
 
         let mode = match get("MODE").as_deref() {
             Some("credential-service") => Mode::CredentialService,
@@ -312,6 +318,13 @@ impl Startup {
                 "IDENTITY_HUB_VAULT_PATH and IDENTITY_HUB_VAULT_KEY_FILE must be set together"
             ),
         };
+        if let Some(VaultFiles { path, key_file }) = &vault {
+            // Else a hub started elsewhere would have a new vault, so new keys.
+            anyhow::ensure!(
+                path.is_absolute() && key_file.is_absolute(),
+                "IDENTITY_HUB_VAULT_PATH and IDENTITY_HUB_VAULT_KEY_FILE must be absolute paths"
+            );
+        }
         let config = Config {
             mode,
             bind_addr,
@@ -320,11 +333,11 @@ impl Startup {
             sts_client_secret,
             scope_pattern,
             insecure_http: parse("INSECURE_HTTP", get("INSECURE_HTTP"), true)?,
-            trusted_issuer_dids: list("TRUSTED_ISSUER_DIDS"),
+            trusted_issuer_dids: list("TRUSTED_ISSUER_DIDS")?,
             #[cfg(feature = "trusted-issuers-registry")]
             trusted_issuers_registry,
-            known_holder_pids: list("KNOWN_HOLDER_PIDS"),
-            allowed_outbound_hosts: list("ALLOW_RESOLVE_HOSTS"),
+            known_holder_pids: list("KNOWN_HOLDER_PIDS")?,
+            allowed_outbound_hosts: list("ALLOW_RESOLVE_HOSTS")?,
             #[cfg(feature = "oid4vci")]
             oid4vci_client_id: get("OID4VCI_CLIENT_ID"),
             #[cfg(feature = "oid4vci")]
@@ -358,15 +371,19 @@ fn check_root_certs(pem: &[u8]) -> anyhow::Result<()> {
         !String::from_utf8_lossy(pem).contains("PRIVATE KEY"),
         "it has a private key"
     );
+    add_root_certs(reqwest::Client::builder(), pem)?.build()?;
+    Ok(())
+}
+
+/// Makes `client` trust the certificates of `pem` too.
+pub(crate) fn add_root_certs(
+    client: reqwest::ClientBuilder,
+    pem: &[u8],
+) -> anyhow::Result<reqwest::ClientBuilder> {
     let certificates = reqwest::Certificate::from_pem_bundle(pem)?;
     anyhow::ensure!(!certificates.is_empty(), "no PEM certificate");
-    let client = certificates
-        .into_iter()
-        .fold(reqwest::Client::builder(), |client, certificate| {
-            client.add_root_certificate(certificate)
-        });
-    client.build()?;
-    Ok(())
+    let certificates = certificates.into_iter();
+    Ok(certificates.fold(client, |client, c| client.add_root_certificate(c)))
 }
 
 /// The `did:web` a registry base URL's host and port resolve to:

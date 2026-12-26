@@ -530,10 +530,8 @@ fn http_client(config: &Config, redirects: reqwest::redirect::Policy) -> reqwest
     // Operator-supplied trust anchors (`IDENTITY_HUB_EXTRA_ROOT_CERTS`), added to -
     // never replacing - the built-in web roots.
     for pem in &config.extra_root_certs {
-        let certificates = reqwest::Certificate::from_pem_bundle(pem);
-        for certificate in certificates.expect("extra_root_certs has PEM certificates") {
-            http = http.add_root_certificate(certificate);
-        }
+        http = crate::config::add_root_certs(http, pem)
+            .expect("extra_root_certs has PEM certificates");
     }
     http.build()
         .expect("reqwest client with a static host.docker.internal override builds")
