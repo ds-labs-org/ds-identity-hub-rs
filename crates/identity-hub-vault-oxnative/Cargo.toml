@@ -11,15 +11,16 @@ description = "Persistent identity keys, issuer state and received credentials f
 ds-dcp-core-rs = { workspace = true }
 identity-hub-core = { path = "../identity-hub-core", default-features = false }
 # Pinned by rev: oxnative is young and under heavy development. This is its
-# main, where the `vault` feature is merged. The Oxigraph fork is not needed:
+# main, at the revision that the Oxigraph fork and contreforts-config use, so
+# that the program has one copy. The Oxigraph fork is not needed here:
 # this store is key-value, and the fork's own vaulted graphs are not wired
 # into its public API yet.
-oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "eb21b8f62b081937441a1f3389a10377d994abc5", features = ["vault"] }
+oxnative = { git = "https://github.com/ds-labs-org/oxnative", rev = "a4d555a77af9f11ef13c0bfb3a00c7b5dbb2cd6e", features = ["vault"] }
 zeroize = "1.8"
 
 [dev-dependencies]
-# To write encrypted values where they don't belong.
-fjall = "3.1"
+# To write encrypted values where they don't belong. The one oxnative uses.
+fjall = { git = "https://github.com/nka11/fjall", rev = "e252ecd5f7ed181118c70abd684268aab15d0092" }
 tempfile = "3"
 
 # To make a write fail.

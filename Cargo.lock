@@ -427,7 +427,7 @@ dependencies = [
  "contreforts-declaration",
  "dirs",
  "oxigraph",
- "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0)",
+ "oxnative",
  "parking_lot",
  "serde",
  "serde_json",
@@ -897,8 +897,7 @@ checksum = "ef25905e51abafe4dcea6c15fec58c57b601cdbd0ee53d22ea1d3016c587d39b"
 [[package]]
 name = "fjall"
 version = "3.1.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e98f7212d748b723dcfbd43d5f166958945ad2c05ad4537fb99bcda42ad8a96"
+source = "git+https://github.com/nka11/fjall?rev=e252ecd5f7ed181118c70abd684268aab15d0092#e252ecd5f7ed181118c70abd684268aab15d0092"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -1521,7 +1520,7 @@ dependencies = [
  "ds-dcp-core-rs",
  "fjall",
  "identity-hub-core",
- "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=eb21b8f62b081937441a1f3389a10377d994abc5)",
+ "oxnative",
  "rustix",
  "tempfile",
  "zeroize",
@@ -1938,14 +1937,14 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oxigraph"
 version = "0.5.14"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "dashmap",
  "getrandom 0.4.3",
  "js-sys",
  "libc",
  "oxiri",
- "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0)",
+ "oxnative",
  "oxrdf",
  "oxrdfio",
  "oxsdatatypes 0.2.5",
@@ -1976,7 +1975,7 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 [[package]]
 name = "oxjsonld"
 version = "0.2.8"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "json-event-parser",
  "oxiri",
@@ -1988,17 +1987,7 @@ dependencies = [
 [[package]]
 name = "oxnative"
 version = "0.1.0-dev"
-source = "git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0#12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0"
-dependencies = [
- "chacha20poly1305",
- "fjall",
- "zeroize",
-]
-
-[[package]]
-name = "oxnative"
-version = "0.1.0-dev"
-source = "git+https://github.com/ds-labs-org/oxnative?rev=eb21b8f62b081937441a1f3389a10377d994abc5#eb21b8f62b081937441a1f3389a10377d994abc5"
+source = "git+https://github.com/ds-labs-org/oxnative?rev=a4d555a77af9f11ef13c0bfb3a00c7b5dbb2cd6e#a4d555a77af9f11ef13c0bfb3a00c7b5dbb2cd6e"
 dependencies = [
  "chacha20poly1305",
  "fjall",
@@ -2008,7 +1997,7 @@ dependencies = [
 [[package]]
 name = "oxrdf"
 version = "0.3.6"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "hex",
  "oxilangtag",
@@ -2022,7 +2011,7 @@ dependencies = [
 [[package]]
 name = "oxrdfio"
 version = "0.2.8"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "oxjsonld",
  "oxrdf",
@@ -2034,7 +2023,7 @@ dependencies = [
 [[package]]
 name = "oxrdfxml"
 version = "0.2.6"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -2055,7 +2044,7 @@ dependencies = [
 [[package]]
 name = "oxsdatatypes"
 version = "0.2.5"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "js-sys",
  "thiserror 2.0.20",
@@ -2064,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "oxttl"
 version = "0.2.6"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "memchr",
  "oxilangtag",
@@ -3062,7 +3051,7 @@ dependencies = [
 [[package]]
 name = "sparesults"
 version = "0.3.6"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "json-event-parser",
  "memchr",
@@ -3074,7 +3063,7 @@ dependencies = [
 [[package]]
 name = "spareval"
 version = "0.2.10"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "hex",
  "json-event-parser",
@@ -3096,7 +3085,7 @@ dependencies = [
 [[package]]
 name = "spargebra"
 version = "0.4.9"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -3109,7 +3098,7 @@ dependencies = [
 [[package]]
 name = "sparopt"
 version = "0.3.10"
-source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=2fb7107e4cb42492bd50e54f78887598f8a29a70#2fb7107e4cb42492bd50e54f78887598f8a29a70"
 dependencies = [
  "oxrdf",
  "rand 0.10.2",
