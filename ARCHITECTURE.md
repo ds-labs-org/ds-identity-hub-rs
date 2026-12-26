@@ -1183,7 +1183,11 @@ Decisions:
 
 - **Fail closed.** A missing or wrong vault key, an unreadable record or a
   vault opened by another process stops the hub. It never falls back to a
-  new key, which would silently change a published identity.
+  new key, which would silently change a published identity. **One exception,
+  not fixed yet**: damage to the engine's journal, which holds all of a small
+  vault, can make it look new
+  ([oxnative#33](https://github.com/ds-labs-org/oxnative/issues/33)), or miss
+  records. If a hub's key changes unexpectedly, stop it and restore a backup.
 - **Durable before use.** A new key is synced to disk before it signs
   anything or appears in a DID document.
 - **oxnative directly, not the Oxigraph fork.** A key store is key-value.
@@ -1261,6 +1265,9 @@ Limits:
 - **A clock far ahead deletes records too early**, by more than the retention
   past a credential's expiry. Once the clock is right again, a revoked one is
   valid again and can't be revoked. Keep the clock synchronized.
+- **A deleted record stays on disk, encrypted**, until the engine rewrites its
+  files, which can take some 100 MB of new writes: a quiet hub may never get there.
+  Whoever has the vault, or a backup, and its key can still read it.
 - OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
   at most, and an offer not yet redeemed has to be made again. Nor is
   the cache of `jti` values already seen.
@@ -1324,6 +1331,7 @@ Limits:
   too early**, for good.
 - **The limit counts deliveries, not bytes.** One can have 2 MB, so a trusted issuer
   can fill some 4 GB, on disk and in memory, which a restart no longer empties.
+- **A deleted credential stays on disk, encrypted**, as the issuer's records do.
 - **Memory of deleted credentials is not given back** until a restart: Oxigraph's
   in-memory store keeps what is removed from it.
 - Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.

@@ -411,6 +411,36 @@ fn a_record_altered_on_disk_is_refused() {
     assert!(error.contains("Credentials: "), "{error}");
 }
 
+/// Unlike an altered file, this has valid checksums: only decrypting tells.
+#[test]
+fn a_record_moved_to_another_number_is_refused() {
+    let fixture = Fixture::new();
+    let records = fixture.open().records(DID).unwrap();
+    records
+        .commit(&[
+            put(Table::Credentials, "a", "1"),
+            put(Table::Credentials, "b", "2"),
+        ])
+        .unwrap();
+    drop(records);
+    {
+        let db = fjall::Database::builder(fixture.vault().join("fjall"))
+            .open()
+            .unwrap();
+        let keys = db
+            .keyspace("identity_keys", fjall::KeyspaceCreateOptions::default)
+            .unwrap();
+        let [a, b] = [0_u64, 1].map(|n| raw_key(Table::Credentials, &n.to_be_bytes()));
+        let sealed = keys.get(&a).unwrap().unwrap();
+        assert!(keys.get(&b).unwrap().is_some());
+        keys.insert(&b, sealed).unwrap();
+        db.persist(fjall::PersistMode::SyncAll).unwrap();
+    }
+    let error = records_error(&fixture);
+    assert!(error.contains("Credentials: "), "{error}");
+    assert!(error.contains("cannot be decrypted"), "{error}");
+}
+
 #[test]
 fn records_in_several_tables_and_in_the_journal_are_read() {
     let fixture = Fixture::new();
