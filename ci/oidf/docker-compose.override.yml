@@ -2,7 +2,7 @@
 # (see run.sh). Two changes, both for the hub under test:
 #
 # - nginx serves a certificate for localhost.emobix.co.uk issued by a CA that
-#   run.sh generates and hands to the hub with --extra-root-cert. The image's
+#   run.sh generates and hands to the hub with IDENTITY_HUB_EXTRA_ROOT_CERTS. The image's
 #   built-in certificate is a self-signed CN=localhost one that no TLS client
 #   doing hostname verification accepts.
 # - the suite server can reach the hub on the runner host, because the suite's

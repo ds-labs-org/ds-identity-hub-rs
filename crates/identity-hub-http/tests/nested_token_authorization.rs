@@ -353,7 +353,7 @@ async fn a_token_from_this_hubs_own_sts_is_accepted_by_its_own_presentation_api(
 /// forwards was minted by this hub's own STS, whose key this process holds,
 /// yet the Presentation API fetches `state.sts_party`'s DID document over
 /// HTTP to verify it. That party lives at `127.0.0.1:<bind port>`, so with
-/// `--insecure-http false` the fetch goes to `https://127.0.0.1:<port>/`,
+/// `IDENTITY_HUB_INSECURE_HTTP=false` the fetch goes to `https://127.0.0.1:<port>/`,
 /// which no listener serves (this hub has no TLS listener): every DCP
 /// presentation fails in the secure mode. Here the hub's own router counts
 /// the fetches; the TCK's own flow (a verifier wrapping the STS's nested
@@ -420,7 +420,7 @@ async fn a_nested_token_from_this_hubs_own_sts_is_verified_without_fetching_its_
         fetches.load(Ordering::SeqCst),
         0,
         "the hub fetched its own DID document over HTTP to verify a token it \
-         signed itself - with --insecure-http false that is https://127.0.0.1:<port>/, which \
+         signed itself - with IDENTITY_HUB_INSECURE_HTTP=false that is https://127.0.0.1:<port>/, which \
          nothing serves"
     );
 }

@@ -108,19 +108,22 @@ Ports: 9080 base, 9081 identity API, 9082 credentials/presentation API
 `ds-identity-hub-rs` boots in Credential Service mode:
 
 ```
-cargo run --release -p identity-hub-http --bin identity-hub -- \
-  credential-service --bind 0.0.0.0:18080 --did-host 127.0.0.1:18080 \
-  --trusted-issuer-did did:web:127.0.0.1%3A18080:credential-service \
-  --sts-client-secret tck-secret
+export CONFIG_STORE_PATH=... CONFIG_STORE_KEY_FILE=...   # see ../README.md, "Settings"
+IDENTITY_HUB_MODE=credential-service \
+IDENTITY_HUB_BIND=0.0.0.0:18080 IDENTITY_HUB_DID_HOST=127.0.0.1:18080 \
+IDENTITY_HUB_TRUSTED_ISSUER_DIDS=did:web:127.0.0.1%3A18080:credential-service \
+IDENTITY_HUB_STS_CLIENT_SECRET=tck-secret \
+  identity-hub config import
+identity-hub
 ```
 
 Its Presentation API is `POST /presentations/query`; its own embedded STS is
 `POST /sts/token` (client id `tck-client` by default; the secret has no
 default, and `verifier-token` sends `tck-secret` unless told otherwise).
 
-**The `--trusted-issuer-did` flag is required as of the 2026-09-20 security
+**The setting `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` is required as of the 2026-09-20 security
 hardening** (see `../ARCHITECTURE.md`'s "What's simplified or stubbed",
-change 11): an empty `--trusted-issuer-did` list now means the Storage API
+change 11): an empty list now means the Storage API
 (`POST /credentials`) and Credential Offer API (`POST /offers`) reject
 *every* write with `401`, not "no restriction" as before. `verifier-token`'s
 own seed call (below) authenticates itself with a token minted by the

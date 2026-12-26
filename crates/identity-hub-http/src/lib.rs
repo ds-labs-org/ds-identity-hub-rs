@@ -13,6 +13,7 @@ pub mod oid4vci;
 pub mod outbound;
 pub mod persistence;
 pub mod registry_trust;
+pub mod settings;
 pub mod state;
 pub mod validation;
 

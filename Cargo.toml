@@ -7,9 +7,10 @@ members = [
     "crates/identity-hub-contreforts",
     "crates/identity-hub-vault-oxnative",
     "vendor/contreforts-core",
+    "vendor/contreforts-config",
 ]
 
-# vendor/contreforts-core's own Cargo.toml inherits `version`/`edition` via
+# vendor/contreforts-core's own Cargo.toml (and vendor/contreforts-config's) inherits `version`/`edition` via
 # `.workspace = true` -- it is designed to be vendored as a workspace member
 # of a consuming project, not built standalone (its own repo has no
 # `[workspace]` of its own; upstream expects a superproject to supply
@@ -19,6 +20,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["DS Labs"]
 repository = "https://github.com/ds-labs-org/ds-identity-hub-rs"
 
 [workspace.dependencies]
@@ -50,7 +52,7 @@ p256 = { version = "0.13", features = ["ecdsa", "pem"] }
 rand = "0.8"
 base64 = "0.22"
 regex = "1"
-clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
 # gzip for the StatusList2021 bitstring served by the Issuer Service.
 flate2 = "1"
 
@@ -61,8 +63,20 @@ flate2 = "1"
 oxigraph = { version = "0.5", default-features = false }
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
-# Required only because vendor/contreforts-core inherits these via
+# The hub's own settings and secrets.
+contreforts-config = { path = "vendor/contreforts-config" }
+contreforts-core = { path = "vendor/contreforts-core" }
+# Required only because the vendored crates inherit these via
 # `.workspace = true` (see the members comment above) - not used directly
 # by this project's own crates.
 dirs = "5"
 urlencoding = "2"
+
+# Oxigraph 0.5 with the `oxnative` storage (pure Rust, needs Rust 1.90), which
+# contreforts-config keeps the settings in. Every crate of its family used here
+# must come from the same revision.
+[patch.crates-io]
+oxigraph = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6713dbdeec27c70464b871d38fc05f155" }
+oxrdf = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6713dbdeec27c70464b871d38fc05f155" }
+oxttl = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6713dbdeec27c70464b871d38fc05f155" }
+spargebra = { git = "https://github.com/contreforts-ai/oxigraph", rev = "232087d6713dbdeec27c70464b871d38fc05f155" }

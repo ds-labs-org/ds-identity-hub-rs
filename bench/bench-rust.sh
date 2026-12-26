@@ -47,7 +47,7 @@ PRESENTATION_URL="${TARGET_BASE_URL}/presentations/query"
 # confinement (change 10) needed NO corresponding flag here: verifier-token
 # hosts its own did:web documents on 127.0.0.1, which
 # `identity_hub_http::outbound::OutboundPolicy` already allow-lists
-# unconditionally (see its own module doc comment) - `--allow-resolve-host`
+# unconditionally (see its own module doc comment) - `IDENTITY_HUB_ALLOW_RESOLVE_HOSTS`
 # is not needed for this bench setup.
 HUB_DID="did:web:127.0.0.1%3A${RUST_PORT}:credential-service"
 
@@ -71,10 +71,15 @@ echo "Building release binaries (no-op if already built) ..."
 (cd "$BENCH_DIR/verifier-token" && cargo build --release) 2>&1 | tail -5
 
 echo "Starting ds-identity-hub-rs Credential Service on :${RUST_PORT} ..."
-nohup "$REPO_ROOT/target/release/identity-hub" credential-service \
-  --bind "0.0.0.0:${RUST_PORT}" --did-host "127.0.0.1:${RUST_PORT}" \
-  --trusted-issuer-did "$HUB_DID" \
-  --sts-client-secret tck-secret \
+export CONFIG_STORE_PATH="$TOKEN_TMP_DIR/hub-config" CONFIG_STORE_KEY_FILE="$TOKEN_TMP_DIR/hub-config.key"
+rm -rf "$CONFIG_STORE_PATH" "$CONFIG_STORE_KEY_FILE"
+(umask 077; head -c 32 /dev/urandom > "$CONFIG_STORE_KEY_FILE")
+IDENTITY_HUB_MODE=credential-service \
+IDENTITY_HUB_BIND="0.0.0.0:${RUST_PORT}" IDENTITY_HUB_DID_HOST="127.0.0.1:${RUST_PORT}" \
+IDENTITY_HUB_TRUSTED_ISSUER_DIDS="$HUB_DID" \
+IDENTITY_HUB_STS_CLIENT_SECRET=tck-secret \
+  "$REPO_ROOT/target/release/identity-hub" config import
+nohup "$REPO_ROOT/target/release/identity-hub" \
   > "$RESULTS_DIR/service.log" 2>&1 &
 for _ in $(seq 1 60); do
   ss -tln 2>/dev/null | grep -q ":${RUST_PORT} " && break

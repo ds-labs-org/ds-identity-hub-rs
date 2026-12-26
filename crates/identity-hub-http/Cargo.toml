@@ -30,7 +30,9 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
 regex = { workspace = true }
-clap = { workspace = true }
+anyhow = { workspace = true }
+contreforts-config = { workspace = true }
+contreforts-declaration = { path = "../../vendor/contreforts-core/declaration" }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 chrono = { workspace = true }
@@ -39,7 +41,7 @@ rand = { workspace = true }
 [features]
 default = ["vc11", "oid4vci", "vault-oxnative"]
 # OpenID for Verifiable Credential Issuance: the issuer's and the wallet's
-# endpoints and the `--oid4vci-*` flags. On by default; without it the hub
+# endpoints and their settings. On by default; without it the hub
 # issues and receives credentials over DCP only.
 oid4vci = ["identity-hub-core/oid4vci"]
 # Legacy: issuing, storing and presenting VC Data Model 1.1 credentials (the
@@ -47,13 +49,14 @@ oid4vci = ["identity-hub-core/oid4vci"]
 # hub handles VC 2.0 only.
 vc11 = ["identity-hub-core/vc11"]
 # Trusting issuers through the dataspace's trusted issuers registry
-# (`--trusted-issuers-registry`, see src/registry_trust.rs). Off by default:
-# without it the binary has no registry flags and does not depend on
+# (`IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY`, see src/registry_trust.rs). Off by default:
+# without it the hub refuses that setting and does not depend on
 # trusted-issuers-core.
 trusted-issuers-registry = ["dep:trusted-issuers-core"]
 # Identity keys, issuer state and received credentials kept across restarts in an
-# encrypted oxnative vault (`--vault-path`, `--vault-key-file`). On by default;
-# without it the binary has no vault flags, and all of that is lost at each restart.
+# encrypted oxnative vault (`IDENTITY_HUB_VAULT_PATH`, `IDENTITY_HUB_VAULT_KEY_FILE`).
+# On by default; without it the hub refuses those settings, and all of that is lost
+# at each restart. The settings are in an oxnative store of their own either way.
 vault-oxnative = ["dep:identity-hub-vault-oxnative"]
 
 [dev-dependencies]

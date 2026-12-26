@@ -29,8 +29,8 @@ module.
 
 ## Role and serving surfaces
 
-Two process modes, selected at startup (`identity-hub credential-service`
-or `identity-hub issuer-service`):
+Two process modes, selected by the setting `IDENTITY_HUB_MODE`
+(`credential-service` or `issuer-service`):
 
 - **Credential Service** — both DCP sub-protocols: the **Verifiable
   Presentation Protocol**'s Resolution API (`POST /presentations/query`,
@@ -77,13 +77,13 @@ Creating an offer (`POST /oid4vci/offers` on the Issuer Service) and asking
 the wallet to redeem one are operator actions neither spec defines; both
 require HTTP Basic auth with the configured STS client credentials. The
 wallet keeps the DCP side's posture: outbound allow-list on every request,
-and only credentials from a trusted issuer (a `--trusted-issuer-did`, or
+and only credentials from a trusted issuer (one of `IDENTITY_HUB_TRUSTED_ISSUER_DIDS`, or
 one the trusted issuers registry accredits for the credential's type),
 genuinely signed and bound to this Credential Service's own DID, are stored.
 
 Against third-party issuers the wallet also uses DPoP when the issuer
-advertises it and `private_key_jwt` client authentication when started with
-`--oid4vci-client-id`. `--oid4vci-offer-endpoint` mounts the spec's
+advertises it and `private_key_jwt` client authentication when it has
+`IDENTITY_HUB_OID4VCI_CLIENT_ID`. `IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT` mounts the spec's
 Credential Offer Endpoint (`GET /oid4vci/wallet/credential_offer`), off by
 default. CI runs the OpenID Foundation conformance suite's OID4VCI wallet
 test plan against it (`ci/oidf/run.sh`).
@@ -92,13 +92,13 @@ test plan against it (`ci/oidf/run.sh`).
 
 Behind the `trusted-issuers-registry` Cargo feature, off by default
 (`cargo build --features identity-hub-http/trusted-issuers-registry`;
-without it the binary has no registry flags and no registry dependency).
-With `--trusted-issuers-registry <url>` (and optionally
-`--trusted-issuers-registry-did`, which defaults to the `did:web` of the
+without it the hub refuses the registry settings and has no registry dependency).
+With the URL in `IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY` (and optionally
+`IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY_DID`, which defaults to the `did:web` of the
 URL's host), a Credential Service takes its "Verify Trust" decisions from
 the dataspace's
 [trusted issuers registry](https://github.com/ds-labs-org/ds-trusted-issuers-registry-rs)
-instead of the static `--trusted-issuer-did` list, which is then not
+instead of the static `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list, which is then not
 consulted. It fetches the registry's signed snapshot, verifies it against
 the key in the registry's DID document (both through the outbound
 allow-list, to which the registry's hosts are added), and checks locally:
@@ -120,16 +120,16 @@ is trusted; a failed refresh keeps the cached snapshot until it expires.
 By default a restart loses the hub's keys, the issuer's holders, credential records
 and revocation list, and the credentials a Credential Service received. A vault,
 an encrypted directory, keeps them. Received credentials are deleted 7 days after
-they expire (`--credential-retention-days`).
+they expire (`IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`).
 
 ```sh
-cargo build --release -p identity-hub-http
 (umask 077; head -c 32 /dev/urandom > /etc/identity-hub/vault.key)   # once
-identity-hub issuer-service --vault-path /var/lib/identity-hub/vault \
-  --vault-key-file /etc/identity-hub/vault.key ...
+IDENTITY_HUB_VAULT_PATH=/var/lib/identity-hub/vault \
+IDENTITY_HUB_VAULT_KEY_FILE=/etc/identity-hub/vault.key \
+  identity-hub config import
 ```
 
-(or `IDENTITY_HUB_VAULT_PATH` and `IDENTITY_HUB_VAULT_KEY_FILE`). One vault
+The settings are kept without it (see "Settings"). One vault
 per running hub, on a local disk: on NFS, a killed hub could leave
 a file that stops the vault from opening. Back up the vault and the key file
 separately: together they give the private keys, and without the key file the
@@ -153,15 +153,14 @@ IdentityHub's Issuer Admin API `v1alpha` so the same governance console can
 drive either. The contract it implements is `governance/api-contract.md`,
 section 1; tests are in `crates/identity-hub-http/tests/issuer_admin_api.rs`.
 
-- **Separate listener**, `--admin-bind` (default `127.0.0.1:8182`), started
-  only when an admin token is set (`--admin-token` or, preferably, env
-  `IDENTITY_HUB_ADMIN_TOKEN`). No token, no listener.
+- **Separate listener**, `IDENTITY_HUB_ADMIN_BIND` (default `127.0.0.1:8182`), started
+  only when an admin token is set (`IDENTITY_HUB_ADMIN_TOKEN`). No token, no listener.
 - Every request needs `Authorization: Bearer <admin token>`; otherwise
   `401 {"error": ...}`. All errors are JSON `{"error"}`: `400` malformed or
   invalid body, `404` unknown id, `409` duplicate or rule violation, `500`
   the change could not be saved, `503` a capped table is full.
 - Single tenant: `{pc}` is the base64 (standard or url-safe, padded or
-  not) of `--participant-context-id` (default `issuer`, i.e. `aXNzdWVy`);
+  not) of `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID` (default `issuer`, i.e. `aXNzdWVy`);
   anything else is `404`.
 - `.../query` endpoints take an EDC QuerySpec (`offset`, `limit` default 50
   capped at 500, `filterExpression` with `=` only, `sortField`,
@@ -187,11 +186,11 @@ section 1; tests are in `crates/identity-hub-http/tests/issuer_admin_api.rs`.
 | `GET /credentials/{id}/status` | `200 {"status": "active"\|"revoked"}` / `404` |
 | `POST /credentials/{id}/revoke` | `200` + record (idempotent); sets the status-list bit |
 
-The catalog starts with the definitions of `--issuer-config` (see
+The catalog starts with the definitions of `IDENTITY_HUB_ISSUER_CONFIG` (see
 "Which credentials are issued"). `GET /metadata` lists every definition, and a DCP
 Credential Request naming an unknown definition id is `400`.
 
-`--holder-approval auto|manual` (default `auto`) decides what a Credential
+`IDENTITY_HUB_HOLDER_APPROVAL=auto|manual` (default `auto`) decides what a Credential
 Request from a DID with no holder record does: `auto` creates the holder
 `approved` and delivers immediately (the DCP TCK flow, unchanged); `manual`
 creates it `pending` and the issuance process waits as `SUBMITTED` until an
@@ -220,7 +219,7 @@ it: after a timeout, or any answer but a 2xx. It can be revoked like any other.
 Over OID4VCI `deliveryConfirmed` is always `true`, since the credential is the
 answer to the holder's own request. A credential that could not be sent leaves
 no record. Records are deleted 7 days after their credential expires
-(`--credential-retention-days`), which frees their bit.
+(`IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`), which frees their bit.
 
 All of this state is lost on restart, unless the hub has a vault (see
 "Persistent keys and state").
@@ -260,12 +259,13 @@ crates/
                             messages, credential store, scope matcher, STS)
   identity-hub-http/       HTTP surface, binary, and TCK conformance test
     src/
-      config.rs             Mode/Config
+      config.rs             Mode/Config, and how the settings make one
+      settings.rs            the settings, kept by contreforts-config
       state.rs               shared application state
       auth.rs                 Self-Issued ID Token validation
       handlers.rs             all DCP HTTP routes, both modes
       oid4vci.rs              OID4VCI issuer + wallet routes
-      main.rs                 CLI entry point
+      main.rs                 the program: start, config import, config show
     tests/
       dcp_tck.rs              real dcp-tck-runtime conformance test
       dcp.tck.properties      TCK config bind-mounted into the container
@@ -283,34 +283,97 @@ cargo test -p identity-hub-http --test dcp_tck -- --ignored --nocapture   # need
 
 ## Running it
 
+Give the hub its settings once, with `config import`, then start it:
+
 ```bash
-# Credential Service (VPP + CIP). --trusted-issuer-did is required (may be
-# repeated) - an empty allow-list trusts nobody, so the Storage API and
-# Credential Offer API reject every write with 401 until at least one is
-# given (2026-09-20 fix, HIGH; see Config::trusted_issuer_dids's doc comment):
-# Every mode needs the operator secret of the embedded STS and the OID4VCI
-# operator endpoints: there is no default (--sts-client-secret, or):
-export IDENTITY_HUB_STS_CLIENT_SECRET=change-me-too
-cargo run -p identity-hub-http --bin identity-hub -- credential-service --did-host localhost:8080 --trusted-issuer-did did:web:some-issuer.example:issuer
+cargo build --release -p identity-hub-http
+export CONFIG_STORE_PATH=/var/lib/identity-hub/config
+export CONFIG_STORE_KEY_FILE=/etc/identity-hub/config.key
+(umask 077; head -c 32 /dev/urandom > "$CONFIG_STORE_KEY_FILE")   # once
 
-# ...or trust whatever the dataspace's trusted issuers registry accredits
-# (needs the trusted-issuers-registry feature):
-cargo run -p identity-hub-http --features trusted-issuers-registry --bin identity-hub -- credential-service --did-host localhost:8080 --trusted-issuers-registry https://registry.example
+# A Credential Service (VPP + CIP). Without a trusted issuer it refuses every
+# credential and offer with 401.
+IDENTITY_HUB_MODE=credential-service \
+IDENTITY_HUB_STS_CLIENT_SECRET=change-me-too \
+IDENTITY_HUB_DID_HOST=localhost:8080 \
+IDENTITY_HUB_TRUSTED_ISSUER_DIDS=did:web:some-issuer.example:issuer \
+  identity-hub config import
+identity-hub
+```
 
-# Minimal Issuer Service (CIP only):
-cargo run -p identity-hub-http --bin identity-hub -- issuer-service --bind 0.0.0.0:8081 --did-host localhost:8081
+An Issuer Service (CIP only), with a store of its own, the Issuer Admin API on
+127.0.0.1:8182 and holders approved by hand:
 
-# Issuer Service with the Issuer Admin API on 127.0.0.1:8182, holders
-# approved by hand:
-IDENTITY_HUB_ADMIN_TOKEN=change-me \
-cargo run -p identity-hub-http --bin identity-hub -- issuer-service --bind 0.0.0.0:8081 --did-host localhost:8081 \
-  --holder-approval manual
+```bash
+IDENTITY_HUB_MODE=issuer-service \
+IDENTITY_HUB_STS_CLIENT_SECRET=change-me-too \
+IDENTITY_HUB_BIND=0.0.0.0:8081 IDENTITY_HUB_DID_HOST=localhost:8081 \
+IDENTITY_HUB_ADMIN_TOKEN=change-me IDENTITY_HUB_HOLDER_APPROVAL=manual \
+  identity-hub config import
+identity-hub
 curl -s -H 'Authorization: Bearer change-me' http://127.0.0.1:8182/v1alpha/participants/aXNzdWVy
 ```
 
+### Settings
+
+The settings are kept by
+[`contreforts-config`](https://github.com/contreforts-ai/contreforts-config) in
+the directory `CONFIG_STORE_PATH`, the secrets encrypted with the key in
+`CONFIG_STORE_KEY_FILE`: 32 random bytes that "others" have no access to. Those
+two variables (and `RUST_LOG`) are the only ones the hub reads when it starts.
+
+- `identity-hub config import` keeps the settings given as variables, removes
+  those given empty and leaves the others. It changes nothing if the result is not
+  valid; the vault and its key file are only looked at when the hub starts. A
+  running hub uses it from its next start.
+- `identity-hub config show` prints them; of a secret, only that it is set.
+
+A hub without settings does not start, nor one that is given a variable of the
+table with another value than the kept one, even an empty one: it would be
+ignored.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IDENTITY_HUB_MODE` | required | `credential-service` or `issuer-service` |
+| `IDENTITY_HUB_BIND` | `0.0.0.0:8080` | address to listen on |
+| `IDENTITY_HUB_DID_HOST` | `localhost:<port>` | the `host[:port]` others reach the hub at; it is part of its DID |
+| `IDENTITY_HUB_INSECURE_HTTP` | `true` | use HTTP, not HTTPS, for every `did:web` and the hub's own endpoints. Set `false` outside tests |
+| `IDENTITY_HUB_STS_CLIENT_ID` | `tck-client` | client of the token service and the OID4VCI operator endpoints |
+| `IDENTITY_HUB_STS_CLIENT_SECRET` | required | its **secret** |
+| `IDENTITY_HUB_VAULT_PATH`, `IDENTITY_HUB_VAULT_KEY_FILE` | none | see "Persistent keys and state" |
+| `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `7` | days after a credential expires when it, or the issuer's record of it, is deleted; at least 1 |
+| `IDENTITY_HUB_ALLOW_RESOLVE_HOSTS` | none | more hosts the hub may send requests to |
+| `IDENTITY_HUB_EXTRA_ROOT_CERTS` | none | PEM **files** of more certificate authorities to trust |
+| Credential Service | | |
+| `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` | none | issuers whose credentials and offers are accepted |
+| `IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY` | none | URL of the registry that says it instead (feature `trusted-issuers-registry`) |
+| `IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY_DID` | the `did:web` of its host | the registry's DID |
+| `IDENTITY_HUB_KNOWN_HOLDER_PIDS` | any | the `holderPid`s accepted |
+| `IDENTITY_HUB_SCOPE_PATTERN` | the DCP TCK's | regular expression that finds the credential type in a scope |
+| `IDENTITY_HUB_OID4VCI_CLIENT_ID` | none | OAuth client the wallet authenticates as |
+| `IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT` | `false` | mount the wallet's Credential Offer Endpoint |
+| `IDENTITY_HUB_OID4VCI_OFFER_TX_CODE` | none | **secret** Transaction Code it answers with, for conformance tests |
+| Issuer Service | | |
+| `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | JSON **file** of the credentials to issue |
+| `IDENTITY_HUB_HOLDER_APPROVAL` | `auto` | `auto` or `manual`: what happens to unknown DIDs |
+| `IDENTITY_HUB_ADMIN_TOKEN` | none | **secret** bearer token of the admin API; without it there is none |
+| `IDENTITY_HUB_ADMIN_BIND` | `127.0.0.1:8182` | address of the admin API |
+| `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID` | `issuer` | the one `{pc}` the admin API answers to |
+
+Lists are separated by commas, and spaces around a value are dropped. The paths of
+the vault must be absolute. Of the settings that name files, the content is
+kept: import again when a file changes. The vault's key file is read at each
+start. A build refuses the settings of a feature it is without.
+
+**Upgrading from the command-line options:** there are none left.
+`--did-host H` is `IDENTITY_HUB_DID_HOST=H`, and so on, except that the mode is
+`IDENTITY_HUB_MODE` and the options that could be repeated are now lists, with an
+`S` at the end. The variables that were read before keep their names, and must be
+imported too. The vault stays as it is.
+
 ### Which credentials are issued
 
-`--issuer-config <file>` (or env `IDENTITY_HUB_ISSUER_CONFIG`) lists the
+The file given as `IDENTITY_HUB_ISSUER_CONFIG` lists the
 credential types this issuer issues and what each says about its holder, as in
 [`examples/issuer-config.json`](examples/issuer-config.json). The model and the
 field names are those of EDC IdentityHub's issuer.
@@ -331,8 +394,7 @@ field names are those of EDC IdentityHub's issuer.
 
 A credential that would have no claims is not issued: over DCP its process ends
 `ERRORED` with the reason in `errorDetail`, over OID4VCI the wallet gets
-`credential_request_denied`. The hub does not start with a file that has a
-mistake in it. `rules` are not supported and are refused in the file; the admin
+`credential_request_denied`. A file that has a mistake in it is not imported. `rules` are not supported and are refused in the file; the admin
 API stores them, unevaluated.
 
 Without a file, the hub issues a `MembershipCredential` with
@@ -350,7 +412,7 @@ The hub issues, stores and presents credentials of both DCP profiles:
 
 VC 1.1 is legacy, behind the `vc11` Cargo feature, which is on by default.
 Without it the hub neither issues, stores nor presents VC 1.1 credentials, has
-no StatusList2021 endpoint, and does not start with an `--issuer-config` that
+no StatusList2021 endpoint, and refuses an `IDENTITY_HUB_ISSUER_CONFIG` that
 asks for `VC1_0_JWT`. See "Leaving features out" to build it that way.
 
 **Upgrading:** a definition that names no format was issued as VC 1.1 until
@@ -363,8 +425,8 @@ Three Cargo features are on by default, and can be left out of a build:
 | Feature | Without it |
 |---|---|
 | `vc11` | VC 2.0 credentials only |
-| `oid4vci` | DCP only: neither the issuer's nor the wallet's OID4VCI endpoints exist, and the hub does not start with an `--oid4vci-*` flag |
-| `vault-oxnative` | nothing is kept across restarts, and the hub does not start with a `--vault-*` flag |
+| `oid4vci` | DCP only: neither the issuer's nor the wallet's OID4VCI endpoints exist, and the hub refuses the `IDENTITY_HUB_OID4VCI_*` settings |
+| `vault-oxnative` | nothing is kept across restarts, and the hub refuses the `IDENTITY_HUB_VAULT_*` settings. The settings themselves are still kept, in an encrypted store of the same kind |
 
 `--no-default-features` leaves them all out; name those to keep:
 
@@ -375,21 +437,10 @@ cargo build --release -p identity-hub-http --no-default-features --features vc11
 cargo build --release -p identity-hub-http --no-default-features --features vc11,oid4vci            # no vault
 ```
 
-Issuer Admin API flags (issuer-service only):
-
-| Flag | Default | Meaning |
-|---|---|---|
-| `--admin-bind <addr>` | `127.0.0.1:8182` | admin listener address |
-| `--admin-token <token>` / env `IDENTITY_HUB_ADMIN_TOKEN` | unset | bearer token; unset or empty = no admin listener |
-| `--participant-context-id <id>` | `issuer` | the one `{pc}` the admin API answers to |
-| `--holder-approval auto\|manual` | `auto` | approval policy for unknown DIDs |
-| `--credential-retention-days <n>` / env `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `7` | when a credential's record is deleted, in days after it expires; at least 1 |
-| `--issuer-config <file>` / env `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | the credentials to issue |
-
-OID4VCI round trip between the two. Start the Credential Service with
-`--trusted-issuer-did did:web:localhost%3A8081:issuer-service` so it accepts
-what that Issuer Service signs; `<id>:<secret>` is `--sts-client-id`/
-`--sts-client-secret` (the secret is required; the id defaults to `tck-client`):
+OID4VCI round trip between the two. Give the Credential Service the setting
+`IDENTITY_HUB_TRUSTED_ISSUER_DIDS=did:web:localhost%3A8081:issuer-service` so it accepts
+what that Issuer Service signs; `<id>:<secret>` is `IDENTITY_HUB_STS_CLIENT_ID`/
+`IDENTITY_HUB_STS_CLIENT_SECRET` (the secret is required; the id defaults to `tck-client`):
 
 ```bash
 # 1. Issuer operator mints an offer (add "tx_code": true for a PIN).
