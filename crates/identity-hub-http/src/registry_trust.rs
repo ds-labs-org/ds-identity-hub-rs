@@ -1,7 +1,7 @@
 //! The "Verify Trust" step backed by the dataspace's trusted issuers
 //! registry (`ds-trusted-issuers-registry-rs`), when
 //! `Config::trusted_issuers_registry` is set. It replaces the static
-//! `--trusted-issuer-did` list: an issuer is trusted for exactly the
+//! `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list: an issuer is trusted for exactly the
 //! credential types its accreditation chain in the registry covers, and
 //! that is checked for both the caller delivering a message and each
 //! delivered credential's own `iss`.
@@ -178,7 +178,7 @@ impl RegistryTrust {
 
 /// The "Verify Trust" step for `iss` and the credential types at stake:
 /// the registry when one is configured, otherwise the static
-/// `--trusted-issuer-did` list (which ignores the types).
+/// `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list (which ignores the types).
 pub async fn check_issuer(
     state: &AppState,
     iss: &str,

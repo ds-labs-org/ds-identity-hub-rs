@@ -465,6 +465,9 @@ including the first (wrong) fixes tried along the way).
 
 ## What's simplified or stubbed
 
+(The dated entries name the command-line options of their time. Since 2026-12-26
+they are settings: see "Where the settings are".)
+
 - **Real per-request authorization on the Storage API and Credential Offer
   API, added 2026-09-20.** `storage_write` and `credential_offer`
   (`identity-hub-http/src/handlers.rs`) used to accept every well-formed
@@ -1168,6 +1171,33 @@ including the first (wrong) fixes tried along the way).
   with a vault (`--vault-path`, see "Persistent identity
   keys"). Without one, nothing signed before a restart verifies after it.
 
+## Where the settings are
+
+**2026-12-26.** The settings and secrets are kept by `contreforts-config`, as in
+`ds-control-plane-rs`: one entry of kind `ds-identity-hub`, declared in
+`crates/identity-hub-http/src/settings.ttl`, that `src/settings.rs` reads and
+writes. The README, "Settings", says how to use it. Decisions:
+
+- **All of them, and only there.** The options and variables of before are gone:
+  with two places, one is ignored. Only where the store and its key are is still
+  given from outside. A variable that differs from the kept setting, and an
+  option, stop the start.
+- **No defaults without a store**, unlike the control plane: the STS secret has
+  none, so there is nothing to start with.
+- **Files by content.** The issuer's definitions and the certificate authorities
+  are settings, so their content is kept, not their path. A file with a private
+  key is refused as certificates: they are kept in clear.
+- **The vault stays apart.** Keys, holders, records and credentials are what the
+  hub makes, not how it is set up. Only the vault's path and key file are
+  settings, so that a backup of the settings doesn't have the identities. The
+  definitions changed with the admin API are in the vault too, and win over those
+  of the settings.
+- **The store is closed once read**, so settings can be changed while the hub
+  runs, for its next start.
+- **oxnative always.** `contreforts-config` stores in it, through the Oxigraph fork
+  of the workspace's `Cargo.toml`, so a build without the `vault-oxnative` feature
+  has it as well. The vault uses a newer revision, so the default build has two.
+
 ## Persistent identity keys
 
 **2026-12-24.** Every identity gets its key from an
@@ -1244,10 +1274,10 @@ Decisions:
   for the delivery is saved with the process, encrypted, until it ends; it may
   have expired since (see "Stale token on manual approval").
 - **Configuration and admin API.** Only definitions changed, added or deleted
-  on the admin API are saved. They win over `--issuer-config`, with a
+  on the admin API are saved. They win over `IDENTITY_HUB_ISSUER_CONFIG`, with a
   warning at startup; the others follow the file.
 - **Records are deleted 7 days after the credential expires**
-  (`--credential-retention-days`, at least 1), at startup and every hour. The index
+  (`IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`, at least 1), at startup and every hour. The index
   is then free, which bounds what the list can hold: with 7 days and
   credentials of one hour, some 18,700 issued a day. Processes that ended as
   long ago go too, unless a credential still refers to them. Holders stay: they
@@ -1271,7 +1301,7 @@ Limits:
 - OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
   at most, and an offer not yet redeemed has to be made again. Nor is
   the cache of `jti` values already seen.
-- The records of a DID follow its `--did-host`: under another host, the
+- The records of a DID follow its `IDENTITY_HUB_DID_HOST`: under another host, the
   hub starts with an empty state (and credentials issued before point to the
   former one for their revocation list).
 
@@ -1314,7 +1344,7 @@ path can store a credential without saving it.
   a new one is needed. Every later change is refused until a restart.
 - **A record that can't be read stops the hub at startup**, rather than
   leave a credential out.
-- **Expired ones are deleted**, 7 days after (`--credential-retention-days`, as for
+- **Expired ones are deleted**, 7 days after (`IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`, as for
   the issuer's records), at startup and every hour. A delivery goes when all its
   credentials have expired; others stay
   until the store is full: those without an end that can be read (none, one that
@@ -1335,13 +1365,13 @@ Limits:
 - **Memory of deleted credentials is not given back** until a restart: Oxigraph's
   in-memory store keeps what is removed from it.
 - Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.
-- As for the issuer, the records follow the `--did-host`, and restoring a backup loses
+- As for the issuer, the records follow the `IDENTITY_HUB_DID_HOST`, and restoring a backup loses
   the credentials received since.
 
 ## Trusted issuers registry
 
-**2026-10-17.** `--trusted-issuers-registry` (`Config::trusted_issuers_registry`)
-replaces the static `--trusted-issuer-did` list with the dataspace's trusted
+**2026-10-17.** `IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY` (`Config::trusted_issuers_registry`)
+replaces the static `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list with the dataspace's trusted
 issuers registry (`ds-trusted-issuers-registry-rs`), through its
 network-free `trusted-issuers-core` crate (git dependency pinned by rev,
 sharing this project's `ds-dcp-core-rs` rev). `crate::registry_trust`
@@ -1386,7 +1416,7 @@ proof checks live in `identity-hub-core/src/oid4vci.rs`; routes in
 `identity-hub-http/tests/oid4vci.rs`.
 
 All of it is behind the `oid4vci` Cargo feature, on by default (2026-12-25).
-Without it the routes and the `--oid4vci-*` flags are not compiled in
+Without it the routes are not compiled in and the settings are refused
 (`tests/without_oid4vci.rs`).
 
 - **Issuer Service = Credential Issuer, Pre-Authorized Code flow.** The
@@ -1434,7 +1464,7 @@ Without it the routes and the `--oid4vci-*` flags are not compiled in
   ES256 in `dpop_signing_alg_values_supported`, the token, nonce and
   credential requests carry a DPoP proof (RFC 9449) signed with the hub's
   DID key, and one `use_dpop_nonce` challenge per endpoint is answered. With
-  `--oid4vci-client-id` set, the wallet authenticates to the token endpoint
+  `IDENTITY_HUB_OID4VCI_CLIENT_ID` set, the wallet authenticates to the token endpoint
   with `private_key_jwt` (RFC 7523: `iss` = `sub` = client_id, `aud` = the
   AS issuer, `kid` = the hub's DID URL) and puts the client_id in its key
   proofs' `iss`. `credential_identifiers` from the token response's
@@ -1442,14 +1472,14 @@ Without it the routes and the `--oid4vci-*` flags are not compiled in
   Credentials in a format other than those two (for example SD-JWT VC)
   are requested and received but not stored: the response lists them under
   `not_stored`, because DCP can only present JWT VCs.
-- **Credential Offer Endpoint (off by default).** `--oid4vci-offer-endpoint`
+- **Credential Offer Endpoint (off by default).** `IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT`
   mounts `GET /oid4vci/wallet/credential_offer?credential_offer=...` (or
   `credential_offer_uri=...`), the wallet endpoint the spec lets an issuer
   send offers to. It is unauthenticated by nature, so it only exists when
   asked for; every request it makes still goes through `OutboundPolicy`,
-  and storage still requires a trusted issuer. `--oid4vci-offer-tx-code`
+  and storage still requires a trusted issuer. `IDENTITY_HUB_OID4VCI_OFFER_TX_CODE`
   sets the Transaction Code it answers with (conformance testing only).
-  `--extra-root-cert` adds a PEM trust anchor for outbound TLS.
+  `IDENTITY_HUB_EXTRA_ROOT_CERTS` adds a PEM trust anchor for outbound TLS.
 
 ### OID4VCI wallet conformance
 
@@ -1465,7 +1495,7 @@ through its headless browser. `ci/oidf/build-config.py` derives the plan
 config from the suite's own `vci-wallet-test-config-plain.json`, with the
 hub's DID key as `client.jwks`. The suite's nginx gets a certificate for
 `localhost.emobix.co.uk` from a throwaway CA the hub trusts via
-`--extra-root-cert`. The plan only offers `sd_jwt_vc` or `mdoc`, so this
+`IDENTITY_HUB_EXTRA_ROOT_CERTS`. The plan only offers `sd_jwt_vc` or `mdoc`, so this
 exercises the protocol exchange, not storage. The suite has not been run
 from the development sandbox (its registry and build dependencies were
 unreachable there); the CI job is its first run.
@@ -1512,18 +1542,18 @@ What is real:
 
 - **A separate, token-gated listener.** `identity_hub_http::build_admin`
   returns a router only for an Issuer Service with a non-empty admin token
-  (deny by default); `main.rs` serves it on `--admin-bind`, loopback by
+  (deny by default); `main.rs` serves it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
   default. The bearer check runs before routing, with a constant-time
   comparison and a case-insensitive scheme name, so unknown paths are
   `401` too; with the token, unknown paths, wrong methods and bad path
   encodings all answer JSON `{"error"}` (404/405/400). `{pc}` is decoded from any
-  base64 flavour and must equal `--participant-context-id`.
+  base64 flavour and must equal `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID`.
 - **Credential definitions** replace `AppState::supported_credential`. The
   catalog drives `GET /metadata`, the DCP Credential Request API (`400` on
   an unknown id), and the OID4VCI credential configurations. Deleting a
   definition still needed by a SUBMITTED or APPROVED process is `409`.
 - **Holders and approval.** A DCP request from a DID with no holder record
-  creates one, `approved` (`--holder-approval auto`, the default and the
+  creates one, `approved` (`IDENTITY_HUB_HOLDER_APPROVAL=auto`, the default and the
   TCK's flow) or `pending` (`manual`). A pending holder's issuance process
   waits as `SUBMITTED`; approving the holder moves every such process to
   `APPROVED` and spawns delivery through the same
@@ -1601,11 +1631,11 @@ Simplified or not implemented:
 - **OID4VCI issuance skips holder approval, by design.** The operator's
   pre-authorized offer is the approval for that redemption (decided
   2026-10-17). Since the 2026-10-16 audit (E1) the credential still carries
-  a `credentialStatus`, gets a holder record (per `--holder-approval`), a
+  a `credentialStatus`, gets a holder record (per `IDENTITY_HUB_HOLDER_APPROVAL`), a
   `DELIVERED` issuance process (`holderPid` `oid4vci`) and an
   issued-credential record the admin API can revoke, and a rejected holder
   is refused with `credential_request_denied`.
-- **Stale token on manual approval.** With `--holder-approval manual`,
+- **Stale token on manual approval.** With `IDENTITY_HUB_HOLDER_APPROVAL=manual`,
   delivery forwards the `token` claim the holder sent with its original
   request (DCP step 7). Those tokens are short-lived (typically 5 minutes),
   and an operator may approve hours later, so a holder that checks the
@@ -1939,7 +1969,9 @@ ds-identity-hub-rs/
                             credential records, status list, QuerySpec.
         persistence.rs      Saves the issuer's state in the vault.
         admin.rs            Issuer Admin API router (separate listener).
-        main.rs             CLI: `identity-hub credential-service|issuer-service`;
+        settings.rs         the settings, kept by contreforts-config (settings.ttl
+                            declares them)
+        main.rs             `identity-hub`, `identity-hub config import|show`;
                             also runs the one-off Contreforts round-trip
                             proof at startup (Credential Service mode).
                             Its own `#[cfg(test)] mod cli_scheme_switch_tests`
@@ -2002,8 +2034,8 @@ ds-identity-hub-rs/
                                   HTTP, no Docker/TCK needed).
   vendor/
     contreforts-core/      Git submodule (contreforts-ai/contreforts-core),
-                            pinned to commit 95a4940 - the same commit
-                            ds-sql-dps-rs vendors. Provides the
+                            pinned to commit edbffff - the same commit
+                            ds-control-plane-rs vendors. Provides the
                             ContrefortsConnector trait and, via its nested
                             declaration/ crate, the SHACL meta-shape
                             validator identity-hub-contreforts's test uses.
@@ -2021,52 +2053,9 @@ cargo test -p identity-hub-http --test dcp_tck -- --ignored --nocapture   # need
 
 ## Running it
 
-```bash
-# Every mode needs the STS/OID4VCI operator secret (no default):
-export IDENTITY_HUB_STS_CLIENT_SECRET=change-me-too
-
-# Credential Service (VPP + CIP), default port 8080. --trusted-issuer-did is
-# required (may be repeated) - an empty allow-list trusts nobody, so the
-# Storage API and Credential Offer API reject every write with 401 until at
-# least one is given (2026-09-20 fix, HIGH - see "What's simplified or
-# stubbed"'s "Storage API deny-by-default posture" entry):
-cargo run -p identity-hub-http --bin identity-hub -- credential-service \
-  --did-host localhost:8080 --trusted-issuer-did did:web:some-issuer.example:issuer
-
-# Minimal Issuer Service (CIP only), a different port:
-cargo run -p identity-hub-http --bin identity-hub -- issuer-service \
-  --bind 0.0.0.0:8081 --did-host localhost:8081
-
-# ...with the Issuer Admin API (127.0.0.1:8182) and manual holder approval:
-IDENTITY_HUB_ADMIN_TOKEN=change-me cargo run -p identity-hub-http --bin identity-hub -- \
-  issuer-service --bind 0.0.0.0:8081 --did-host localhost:8081 --holder-approval manual
-```
-
-`--did-host` is the `host[:port]` this service is externally reachable at —
-embedded in its own `did:web` identity and advertised service endpoint (see
-`Config`'s doc comment in `crates/identity-hub-http/src/config.rs`).
-`--sts-client-id` defaults to `tck-client`; `--sts-client-secret` (or
-`IDENTITY_HUB_STS_CLIENT_SECRET`) is required and has no default
-(2026-10-16 audit, C1: it used to default to the TCK's public `tck-secret`,
-which let anyone mint STS tokens and OID4VCI offers on a hub started
-without it); `--insecure-http` (plain HTTP `did:web` resolution) defaults
-to `true`, matching this bootstrap's local/test-only scope, and can now be
-turned off with `--insecure-http false` (or `--insecure-http=false`) to
-switch every `did:web` resolution this process performs, and the
-`serviceEndpoint` it advertises in its own DID document, to HTTPS
-(2026-09-20 fix, MEDIUM - previously `--insecure-http` was a bare `bool`
-flag that clap gives no way to set to `false` on any command line, so this
-binary had no way to do HTTPS `did:web` resolution at all; see
-`CommonArgs::insecure_http`'s doc comment in
-`crates/identity-hub-http/src/main.rs` and the "What's simplified or
-stubbed" entry below).
-`--trusted-issuer-did` (repeatable) populates `Config::trusted_issuer_dids`
-for a Credential Service's Storage/Offer APIs; omitted, it defaults to
-empty, which (2026-09-20 fix, HIGH) means **no issuer is trusted** - the
-Storage API and Credential Offer API reject every write with `401` until at
-least one is given - see that field's doc comment. `--known-holder-pid`
-(repeatable) populates `Config::known_holder_pids` for the Storage API's
-`holderPid` check; that one is unrelated and stays empty-by-default
-permissive on purpose (out of scope for the 2026-09-20 fix - this bootstrap
-has no Credential-Request-tracking state to populate it from yet) - see
-that field's doc comment.
+See the README, "Running it" and "Settings". Two defaults are for local tests:
+`IDENTITY_HUB_INSECURE_HTTP` is `true`, and an empty
+`IDENTITY_HUB_KNOWN_HOLDER_PIDS` accepts any `holderPid` (this service keeps no
+credential requests to know them from). An empty
+`IDENTITY_HUB_TRUSTED_ISSUER_DIDS` trusts nobody, and
+`IDENTITY_HUB_STS_CLIENT_SECRET` has no default.

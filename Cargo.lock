@@ -37,56 +37,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anstream"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824a212faf96e9acacdbd09febd34438f8f711fb84e09a8916013cd7815ca28d"
-dependencies = [
- "anstyle",
- "anstyle-parse",
- "anstyle-query",
- "anstyle-wincon",
- "colorchoice",
- "is_terminal_polyfill",
- "utf8parse",
-]
-
-[[package]]
-name = "anstyle"
-version = "1.0.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "940b3a0ca603d1eade50a4846a2afffd5ef57a9feac2c0e2ec2e14f9ead76000"
-
-[[package]]
-name = "anstyle-parse"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "52ce7f38b242319f7cabaa6813055467063ecdc9d355bbb4ce0c68908cd8130e"
-dependencies = [
- "utf8parse",
-]
-
-[[package]]
-name = "anstyle-query"
-version = "1.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40c48f72fd53cd289104fc64099abca73db4166ad86ea0b4341abe65af83dadc"
-dependencies = [
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "anstyle-wincon"
-version = "3.0.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "291e6a250ff86cd4a820112fb8898808a366d8f9f58ce16d1f538353ad55747d"
-dependencies = [
- "anstyle",
- "once_cell_polyfill",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -452,52 +402,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap"
-version = "4.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa8876b300ab35ba921adea3dfd70157a46249b33f95c9084ae5709785478946"
-dependencies = [
- "clap_builder",
- "clap_derive",
-]
-
-[[package]]
-name = "clap_builder"
-version = "4.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec0797fb7aeb1406c84efac526901f7ec3ead2124f946b494e72879d4b54704d"
-dependencies = [
- "anstream",
- "anstyle",
- "clap_lex",
- "strsim",
-]
-
-[[package]]
-name = "clap_derive"
-version = "4.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f9c751b79415d4e559e3d1fcf128e09e720eb673a06d26cf6f392d37d75b66e0"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 3.0.6",
-]
-
-[[package]]
-name = "clap_lex"
-version = "1.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
-
-[[package]]
-name = "colorchoice"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
-
-[[package]]
 name = "compare"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -514,6 +418,25 @@ name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
+
+[[package]]
+name = "contreforts-config"
+version = "0.1.0"
+dependencies = [
+ "contreforts-core",
+ "contreforts-declaration",
+ "dirs",
+ "oxigraph",
+ "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0)",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tracing",
+ "urlencoding",
+ "zeroize",
+]
 
 [[package]]
 name = "contreforts-core"
@@ -1148,11 +1071,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -1222,12 +1143,6 @@ name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-
-[[package]]
-name = "heck"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hex"
@@ -1567,11 +1482,13 @@ dependencies = [
 name = "identity-hub-http"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "axum",
  "base64 0.22.1",
  "chrono",
- "clap",
+ "contreforts-config",
  "contreforts-core",
+ "contreforts-declaration",
  "ds-dcp-core-rs",
  "flate2",
  "futures",
@@ -1604,7 +1521,7 @@ dependencies = [
  "ds-dcp-core-rs",
  "fjall",
  "identity-hub-core",
- "oxnative",
+ "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=eb21b8f62b081937441a1f3389a10377d994abc5)",
  "rustix",
  "tempfile",
  "zeroize",
@@ -1677,12 +1594,6 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
-
-[[package]]
-name = "is_terminal_polyfill"
-version = "1.70.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itertools"
@@ -2007,12 +1918,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "once_cell_polyfill"
-version = "1.70.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
 name = "opaque-debug"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2032,19 +1937,19 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "oxigraph"
-version = "0.5.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f6632dd080bd07676f06e70254ff5862c9943e9483d700fa7258df73a3f9a6a"
+version = "0.5.14"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "dashmap",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "js-sys",
  "libc",
  "oxiri",
+ "oxnative 0.1.0-dev (git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0)",
  "oxrdf",
  "oxrdfio",
- "oxsdatatypes",
- "rand 0.9.5",
+ "oxsdatatypes 0.2.5",
+ "rand 0.10.2",
  "rustc-hash",
  "siphasher",
  "sparesults",
@@ -2070,15 +1975,24 @@ checksum = "54b4ed3a7192fa19f5f48f99871f2755047fabefd7f222f12a1df1773796a102"
 
 [[package]]
 name = "oxjsonld"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a3e89e005662e60327027f45ec7cefd0472404e01831b5d83a3ac522cfabe0"
+version = "0.2.8"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "json-event-parser",
  "oxiri",
  "oxrdf",
  "ryu-js",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "oxnative"
+version = "0.1.0-dev"
+source = "git+https://github.com/ds-labs-org/oxnative?rev=12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0#12edfc379aa822fe4b6a0434c1bb88a4fd8bb7d0"
+dependencies = [
+ "chacha20poly1305",
+ "fjall",
+ "zeroize",
 ]
 
 [[package]]
@@ -2093,24 +2007,22 @@ dependencies = [
 
 [[package]]
 name = "oxrdf"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be15186205eb60ddbdc2fb47cb25df472c7f399bbe119b68c0972b6b6dd46ea"
+version = "0.3.6"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "hex",
  "oxilangtag",
  "oxiri",
- "oxsdatatypes",
- "rand 0.9.5",
+ "oxsdatatypes 0.2.5",
+ "rand 0.10.2",
  "sha2 0.11.0",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "oxrdfio"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17b3fe3bb34179c376ab04f2a1b32616b0babab574b3b7eef64d587e60d5e1db"
+version = "0.2.8"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "oxjsonld",
  "oxrdf",
@@ -2121,9 +2033,8 @@ dependencies = [
 
 [[package]]
 name = "oxrdfxml"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71853d12051879f3e424c6864e978f5f5cbecd8e86a9817adbccaefccac9d61d"
+version = "0.2.6"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "oxilangtag",
  "oxiri",
@@ -2138,15 +2049,22 @@ version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c17c2ae62ac34fda465f6331105906c0e17b4e088dac3249e1f229b962062503"
 dependencies = [
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "oxsdatatypes"
+version = "0.2.5"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
+dependencies = [
  "js-sys",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "oxttl"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1d0fe19fa62a6a102f85b052bbd86e3cdc3360cd6a338d01bab1a6743bf1d8e"
+version = "0.2.6"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "memchr",
  "oxilangtag",
@@ -2165,6 +2083,16 @@ dependencies = [
  "elliptic-curve",
  "primeorder",
  "sha2 0.10.9",
+]
+
+[[package]]
+name = "parking_lot"
+version = "0.12.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "93857453250e3077bd71ff98b6a65ea6621a19bb0f559a85248955ac12c45a1a"
+dependencies = [
+ "lock_api",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -2385,9 +2313,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.37.5"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "331e97a1af0bf59823e6eadffe373d7b27f485be8748f71471c662c1f269b7fb"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
 ]
@@ -3053,7 +2981,7 @@ checksum = "b437aa3407fcb10cabcb417011280e37f821b5be8df89c9a322cb08be5128d76"
 dependencies = [
  "log",
  "oxigraph",
- "oxsdatatypes",
+ "oxsdatatypes 0.2.3",
  "rayon",
  "regex",
  "rustc-hash",
@@ -3133,9 +3061,8 @@ dependencies = [
 
 [[package]]
 name = "sparesults"
-version = "0.3.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dfa99dba6f5155ef4fdd75b78f794ea0c729e17b07d84eb88ae3c1278d1758d"
+version = "0.3.6"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "json-event-parser",
  "memchr",
@@ -3146,17 +3073,16 @@ dependencies = [
 
 [[package]]
 name = "spareval"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85b51144836ff9ca2f792b7a2422c4170ff04460d86cd8f2f764cf53e339cbec"
+version = "0.2.10"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "hex",
  "json-event-parser",
  "md-5",
  "oxiri",
  "oxrdf",
- "oxsdatatypes",
- "rand 0.9.5",
+ "oxsdatatypes 0.2.5",
+ "rand 0.10.2",
  "regex",
  "rustc-hash",
  "sha1",
@@ -3169,26 +3095,24 @@ dependencies = [
 
 [[package]]
 name = "spargebra"
-version = "0.4.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bef3c186ffb9bf2dde7c5edd5528583f309fcb819b5773cf0e313194a990304f"
+version = "0.4.9"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "oxilangtag",
  "oxiri",
  "oxrdf",
  "peg",
- "rand 0.9.5",
+ "rand 0.10.2",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "sparopt"
-version = "0.3.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "973ee503ab3d6c3de66b4b459233cd5b22b44dad0fb7b8d0931daf73d2ede935"
+version = "0.3.10"
+source = "git+https://github.com/contreforts-ai/oxigraph?rev=232087d6713dbdeec27c70464b871d38fc05f155#232087d6713dbdeec27c70464b871d38fc05f155"
 dependencies = [
  "oxrdf",
- "rand 0.9.5",
+ "rand 0.10.2",
  "spargebra",
 ]
 
@@ -3760,12 +3684,6 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
-
-[[package]]
-name = "utf8parse"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "uuid"
