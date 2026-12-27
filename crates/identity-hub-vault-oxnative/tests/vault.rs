@@ -331,6 +331,7 @@ fn raw(fixture: &Fixture) -> (Db, ColumnFamily) {
         VaultOptions {
             key: VaultKey::new([7; 32]),
             vault_column_families: vec![KEYS_CF],
+            authenticated_column_families: Vec::new(),
         },
     )
     .unwrap();

@@ -73,6 +73,7 @@ impl OxnativeVault {
             VaultOptions {
                 key,
                 vault_column_families: vec![KEYS_CF],
+                authenticated_column_families: Vec::new(),
             },
         )
         .map_err(error)?;

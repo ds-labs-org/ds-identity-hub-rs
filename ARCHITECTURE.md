@@ -1226,6 +1226,9 @@ Decisions:
 - **oxnative directly, not the Oxigraph fork.** A key store is key-value.
   The fork's vaulted graphs are not wired into its public API yet, and this
   crate doesn't wait for them.
+- **A new vault can't be opened by hubs before 2026-12-27**: its values are bound
+  to a random id of the store, so none can be moved from another vault. Older
+  vaults keep opening, unbound. The same goes for the store of the settings.
 - **The vault key comes from a file** of 32 bytes, refused if "others" have
   any access to it. Group access is allowed.
 - **The key is in this process's memory** while it runs. Signing outside the
