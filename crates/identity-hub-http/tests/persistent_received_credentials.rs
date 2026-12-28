@@ -3,7 +3,7 @@
 //!
 //! The hub is called through its router, so that dropping it closes its vault.
 //! Its `did:web` document, and its issuers, are served over HTTP.
-#![cfg(feature = "vault-oxnative")]
+#![cfg(feature = "vault-oxdb")]
 
 mod common;
 
@@ -23,7 +23,7 @@ use identity_hub_core::messages::CredentialContainer;
 use identity_hub_core::records::{Change, NoRecords, RecordStore, StoreError, Table, Vault};
 use identity_hub_core::store::StoredCredentialBatch;
 use identity_hub_http::{AppState, Config, Mode, build_with_vault, start_tasks};
-use identity_hub_vault_oxnative::OxnativeVault;
+use identity_hub_vault_oxdb::OxdbVault;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
@@ -68,7 +68,7 @@ impl Host {
     }
 
     fn boot(&self, dir: &Path, trusted: &str) -> Wallet {
-        let vault = OxnativeVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
+        let vault = OxdbVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
         self.boot_on(&vault, trusted)
     }
 

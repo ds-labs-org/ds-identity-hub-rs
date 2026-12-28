@@ -1,10 +1,14 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use contreforts_oxdb::model::vocab::xsd;
+use contreforts_oxdb::model::{Literal, NamedNode, Quad, Term};
+use contreforts_oxdb::{Store, VaultKey, VaultPolicy};
 use identity_hub_core::keys::KeyStore;
 use identity_hub_core::records::{Change, RecordStore, Table, Vault};
-use identity_hub_vault_oxnative::OxnativeVault;
-use oxnative::{ColumnFamily, ColumnFamilyDefinition, Db, DbOptions, VaultKey, VaultOptions};
+use identity_hub_vault_oxdb::OxdbVault;
 use tempfile::TempDir;
 
 const DID: &str = "did:web:hub.example:issuer-service";
@@ -28,11 +32,11 @@ impl Fixture {
     fn key_file(&self) -> PathBuf {
         self.dir.path().join("vault.key")
     }
-    fn open(&self) -> OxnativeVault {
-        OxnativeVault::open(&self.vault(), &self.key_file()).unwrap()
+    fn open(&self) -> OxdbVault {
+        OxdbVault::open(&self.vault(), &self.key_file()).unwrap()
     }
     fn open_error(&self) -> String {
-        match OxnativeVault::open(&self.vault(), &self.key_file()) {
+        match OxdbVault::open(&self.vault(), &self.key_file()) {
             Ok(_) => panic!("the vault opened"),
             Err(e) => e.to_string(),
         }
@@ -119,17 +123,49 @@ fn concurrent_first_uses_agree_on_one_key() {
 }
 
 #[test]
-fn the_private_key_is_not_on_disk_in_clear() {
+fn nothing_is_on_disk_in_clear() {
     let fixture = Fixture::new();
-    let secret = fixture
-        .open()
-        .load_or_create(DID)
-        .unwrap()
-        .signing_key_bytes;
-    // Positive control: the DID is a record key, which oxnative leaves in
-    // clear, so the search does look where the record is.
-    assert!(on_disk(&fixture.vault(), DID.as_bytes()));
-    assert!(!on_disk(&fixture.vault(), &secret));
+    let vault = fixture.open();
+    let secret = vault.load_or_create(DID).unwrap().signing_key_bytes;
+    let records = vault.records(DID).unwrap();
+    records
+        .commit(&[put(Table::Holders, "jane-doe", "did:web:jane.example")])
+        .unwrap();
+    drop((records, vault));
+    let encoded = STANDARD.encode(secret);
+    let record = STANDARD.encode("did:web:jane.example");
+    let hidden: [&[u8]; 5] = [
+        &secret,
+        encoded.as_bytes(),
+        record.as_bytes(),
+        b"jane",
+        DID.as_bytes(),
+    ];
+    for needle in hidden {
+        assert!(!on_disk(&fixture.vault(), needle));
+    }
+    // Positive control: the search finds them where nothing is encrypted.
+    let plain = fixture.dir.path().join("plain");
+    let store = Store::open(&plain).unwrap();
+    store
+        .extend(raw(&fixture).iter().map(Result::unwrap))
+        .unwrap();
+    drop(store);
+    assert!(hidden[1..].iter().all(|needle| on_disk(&plain, needle)));
+}
+
+/// It would look like a new vault, and the hub would get another identity.
+#[test]
+fn a_vault_of_an_earlier_version_is_refused() {
+    let fixture = Fixture::new();
+    fs::create_dir(fixture.vault()).unwrap();
+    fs::write(fixture.vault().join("OXNATIVE"), "").unwrap();
+    let error = fixture.open_error();
+    assert!(
+        error.contains("contreforts-oxdb-convert hub-vault"),
+        "{error}"
+    );
+    assert_eq!(files(&fixture.vault()).len(), 1);
 }
 
 #[test]
@@ -280,18 +316,6 @@ fn each_did_has_its_own_records() {
 }
 
 #[test]
-fn neither_records_nor_their_ids_are_on_disk_in_clear() {
-    let fixture = Fixture::new();
-    let records = fixture.open().records(DID).unwrap();
-    records
-        .commit(&[put(Table::Holders, "jane-doe", "did:web:jane.example")])
-        .unwrap();
-    drop(records);
-    assert!(on_disk(&fixture.vault(), DID.as_bytes()), "control");
-    assert!(!on_disk(&fixture.vault(), b"jane"));
-}
-
-#[test]
 fn loading_again_or_after_a_commit_gives_what_is_saved() {
     let fixture = Fixture::new();
     let records = fixture.open().records(DID).unwrap();
@@ -317,30 +341,18 @@ fn loading_again_or_after_a_commit_gives_what_is_saved() {
 }
 
 /// The vault without this crate, to write in it what this crate never does.
-fn raw(fixture: &Fixture) -> (Db, ColumnFamily) {
-    const KEYS_CF: &str = "identity_keys";
-    let db = Db::open_read_write_with_vault(
-        &fixture.vault(),
-        vec![ColumnFamilyDefinition {
-            name: KEYS_CF,
-            use_iter: false,
-            min_prefix_size: 0,
-            unordered_writes: false,
-        }],
-        DbOptions::default(),
-        VaultOptions {
-            key: VaultKey::new([7; 32]),
-            vault_column_families: vec![KEYS_CF],
-            authenticated_column_families: Vec::new(),
-        },
-    )
-    .unwrap();
-    let keys = db.column_family(KEYS_CF).unwrap();
-    (db, keys)
+fn raw(fixture: &Fixture) -> Store {
+    let key = VaultKey::new([7; 32]);
+    Store::open_with_vault(fixture.vault(), &key, &VaultPolicy::everything()).unwrap()
 }
 
-fn raw_key(table: Table, number: &[u8]) -> Vec<u8> {
-    [b"records\0", DID.as_bytes(), b"\0", &[table as u8], number].concat()
+fn quad(subject: &str, predicate: &str, object: impl Into<Term>) -> Quad {
+    let node = |iri: &str| NamedNode::new(iri).unwrap();
+    Quad::new(node(subject), node(predicate), object, node(DID))
+}
+
+fn binary(value: &str) -> Literal {
+    Literal::new_typed_literal(value, xsd::BASE_64_BINARY)
 }
 
 fn records_error(fixture: &Fixture) -> String {
@@ -352,146 +364,130 @@ fn records_error(fixture: &Fixture) -> String {
 
 #[test]
 fn a_record_of_an_unknown_format_is_refused() {
-    let number = &[0; 8][..];
-    let cases: [(&[u8], &[u8]); 5] = [
-        (number, b""),
-        // Another version.
-        (number, b"\x02\0\0\0\x01a1"),
-        // An id longer than the value, and one that isn't text.
-        (number, b"\x01\0\0\0\x09a1"),
-        (number, b"\x01\0\0\0\x01\xff1"),
-        (&[0; 7], b"\x01\0\0\0\x01a1"),
+    const S: &str = "urn:identity-hub:record:4:0";
+    const ID: &str = "urn:identity-hub:record:4:id";
+    const VALUE: &str = "urn:identity-hub:record:4:value";
+    let id = || Literal::new_simple_literal("a");
+    let good = || vec![quad(S, ID, id()), quad(S, VALUE, binary("MQ=="))];
+    let cases = [
+        // Without its value, or its id.
+        vec![quad(S, ID, id())],
+        vec![quad(S, VALUE, binary("MQ=="))],
+        // With two.
+        [good(), vec![quad(S, VALUE, binary("Mg=="))]].concat(),
+        // Not binary.
+        vec![quad(S, ID, id()), quad(S, VALUE, binary("%"))],
+        vec![quad(S, ID, id()), quad(S, VALUE, id())],
+        // Without a number.
+        vec![quad("urn:identity-hub:record:4:x", ID, id())],
+        vec![quad(DID, ID, id())],
     ];
-    for (number, value) in cases {
+    for quads in cases {
         let fixture = Fixture::new();
-        let records = fixture.open().records(DID).unwrap();
-        records.commit(&[put(Table::Holders, "a", "1")]).unwrap();
-        drop(records);
-        let (db, keys) = raw(&fixture);
-        db.insert(&keys, &raw_key(Table::Credentials, number), value)
-            .unwrap();
-        db.flush().unwrap();
-        drop((db, keys));
+        raw(&fixture).extend(quads).unwrap();
         let error = records_error(&fixture);
         assert!(
             error.contains("Credentials: unknown record format"),
             "{error}"
         );
     }
-}
-
-#[test]
-fn a_record_altered_on_disk_is_refused() {
     let fixture = Fixture::new();
-    let key = raw_key(Table::Credentials, &[0; 8]);
-    {
-        // In a table file, where most records of a large vault are.
-        let (db, keys) = raw(&fixture);
-        let mut file = db.new_sst_file_for(&keys).unwrap();
-        file.insert(&key, b"\x01\0\0\0\x01a1").unwrap();
-        let file = file.finish().unwrap();
-        db.insert_stt_files(&[(keys, file)]).unwrap();
-    }
+    raw(&fixture).extend(good()).unwrap();
     let records = fixture.open().records(DID).unwrap();
     assert_eq!(loaded(&*records, Table::Credentials), pairs(&[("a", "1")]));
-    drop(records);
-
-    let mut altered = 0;
-    for path in files(&fixture.vault().join("fjall")) {
-        let mut bytes = fs::read(&path).unwrap();
-        // The sealed value follows its key, whose zeros are compressed.
-        let start = raw_key(Table::Credentials, &[]);
-        if let Some(at) = bytes.windows(start.len()).position(|w| w == start) {
-            bytes[at + start.len() + 30] ^= 1;
-            fs::write(&path, bytes).unwrap();
-            altered += 1;
-        }
-    }
-    assert_eq!(altered, 1);
-    let error = records_error(&fixture);
-    assert!(error.contains("Credentials: "), "{error}");
 }
 
-/// All of a small vault is in the engine's journal, which is cut at the first
-/// damaged entry. An empty vault would give the hub another identity.
 #[test]
-fn a_vault_whose_journal_is_damaged_is_not_taken_for_a_new_one() {
+fn a_key_of_an_unknown_format_is_refused_and_not_replaced() {
     let fixture = Fixture::new();
-    drop(fixture.open().load_or_create(DID).unwrap());
+    let short = STANDARD.encode([1; 31]);
+    let key = quad(DID, "urn:identity-hub:key:p256", binary(&short));
+    raw(&fixture).insert(&key).unwrap();
+    let error = fixture.open().load_or_create(DID).unwrap_err().to_string();
+    assert!(error.contains("unknown record format"), "{error}");
+    assert_eq!(raw(&fixture).len(), 1);
+}
+
+/// Each data file, altered in its middle: an error, never a wrong result.
+#[test]
+fn an_altered_vault_is_refused() {
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    vault.load_or_create(DID).unwrap();
+    let records = vault.records(DID).unwrap();
+    records.commit(&[put(Table::Holders, "a", "1")]).unwrap();
+    drop((records, vault));
+    raw(&fixture).optimize().unwrap();
+    let mut altered = 0;
+    for path in files(&fixture.vault()) {
+        let bytes = fs::read(&path).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if bytes.is_empty() || !(name == "MANIFEST" || name.starts_with("vault-")) {
+            continue;
+        }
+        let mut changed = bytes.clone();
+        changed[bytes.len() / 2] ^= 1;
+        fs::write(&path, changed).unwrap();
+        if let Ok(vault) = OxdbVault::open(&fixture.vault(), &fixture.key_file()) {
+            // Some indexes are not used here: those give the right answer.
+            if let (Ok(_), Ok(records)) = (vault.load_or_create(DID), vault.records(DID)) {
+                assert_eq!(loaded(&*records, Table::Holders), pairs(&[("a", "1")]));
+            } else {
+                altered += 1;
+            }
+        } else {
+            altered += 1;
+        }
+        fs::write(&path, bytes).unwrap();
+    }
+    assert!(altered >= 2, "{altered}");
+    let vault = fixture.open();
+    assert_eq!(raw_len(&vault), 1);
+}
+
+fn raw_len(vault: &OxdbVault) -> usize {
+    let records = vault.records(DID).unwrap();
+    records.load(Table::Holders).unwrap().len()
+}
+
+fn damage_log(fixture: &Fixture) {
     let mut damaged = 0;
-    for path in files(&fixture.vault().join("fjall")) {
-        if path.extension().is_some_and(|e| e == "jnl") {
-            let mut bytes = fs::read(&path).unwrap();
-            bytes[..64].fill(0xff);
+    for path in files(&fixture.vault()) {
+        let mut bytes = fs::read(&path).unwrap();
+        if path.extension().is_some_and(|e| e == "log") && !bytes.is_empty() {
+            bytes[..16].fill(0xff);
             fs::write(&path, bytes).unwrap();
             damaged += 1;
         }
     }
     assert_eq!(damaged, 1);
+}
+
+/// The log is all there is of a vault that is new: when its only change is
+/// damaged, the vault opens without it.
+#[test]
+fn a_vault_that_lost_its_last_change_gives_no_new_identity() {
+    let fixture = Fixture::new();
+    let key = quad(DID, "urn:identity-hub:key:p256", binary("AAAA"));
+    raw(&fixture).insert(&key).unwrap();
+    damage_log(&fixture);
     for _ in 0..2 {
-        fixture.open_error();
+        let error = fixture.open().load_or_create(DID).unwrap_err().to_string();
+        assert!(error.contains("restore a backup"), "{error}");
     }
 }
 
-/// Unlike an altered file, this has valid checksums: only decrypting tells.
 #[test]
-fn a_record_moved_to_another_number_is_refused() {
+fn a_key_is_not_lost_with_the_last_change() {
     let fixture = Fixture::new();
-    let records = fixture.open().records(DID).unwrap();
-    records
-        .commit(&[
-            put(Table::Credentials, "a", "1"),
-            put(Table::Credentials, "b", "2"),
-        ])
-        .unwrap();
-    drop(records);
-    {
-        let db = fjall::Database::builder(fixture.vault().join("fjall"))
-            .open()
-            .unwrap();
-        let keys = db
-            .keyspace("identity_keys", fjall::KeyspaceCreateOptions::default)
-            .unwrap();
-        let [a, b] = [0_u64, 1].map(|n| raw_key(Table::Credentials, &n.to_be_bytes()));
-        let sealed = keys.get(&a).unwrap().unwrap();
-        assert!(keys.get(&b).unwrap().is_some());
-        keys.insert(&b, sealed).unwrap();
-        db.persist(fjall::PersistMode::SyncAll).unwrap();
-    }
-    let error = records_error(&fixture);
-    assert!(error.contains("Credentials: "), "{error}");
-    assert!(error.contains("cannot be decrypted"), "{error}");
-}
-
-#[test]
-fn records_in_several_tables_and_in_the_journal_are_read() {
-    let fixture = Fixture::new();
-    let ids: Vec<String> = (0..4).map(|n| format!("a{n}")).collect();
-    {
-        let (db, keys) = raw(&fixture);
-        for (number, id) in (0_u64..).zip(&ids) {
-            let mut file = db.new_sst_file_for(&keys).unwrap();
-            let value = [b"\x01\0\0\0\x02", id.as_bytes(), b"1"].concat();
-            file.insert(&raw_key(Table::Credentials, &number.to_be_bytes()), &value)
-                .unwrap();
-            let file = file.finish().unwrap();
-            db.insert_stt_files(&[(keys.clone(), file)]).unwrap();
-        }
-    }
-    let records = fixture.open().records(DID).unwrap();
-    records
-        .commit(&[
-            put(Table::Credentials, "a1", "2"),
-            delete(Table::Credentials, "a2"),
-        ])
-        .unwrap();
-    drop(records);
-
-    let records = fixture.open().records(DID).unwrap();
-    assert_eq!(
-        loaded(&*records, Table::Credentials),
-        pairs(&[("a0", "1"), ("a1", "2"), ("a3", "1")])
-    );
+    let vault = fixture.open();
+    let secret = vault.load_or_create(DID).unwrap().signing_key_bytes;
+    let records = vault.records(DID).unwrap();
+    records.commit(&[put(Table::Holders, "a", "1")]).unwrap();
+    drop((records, vault));
+    damage_log(&fixture);
+    let key = fixture.open().load_or_create(DID).unwrap();
+    assert_eq!(key.signing_key_bytes, secret);
 }
 
 /// The disk refuses a write (as when it is full) in a process of its own: the
@@ -506,7 +502,7 @@ fn after_a_failed_commit_every_change_is_refused_until_a_restart() {
 
     if let Some(dir) = std::env::var_os(CHILD) {
         let dir = PathBuf::from(dir);
-        let vault = OxnativeVault::open(&dir.join("vault"), &dir.join("vault.key")).unwrap();
+        let vault = OxdbVault::open(&dir.join("vault"), &dir.join("vault.key")).unwrap();
         let records = vault.records(DID).unwrap();
         records.commit(&[put(Table::Holders, "b", "2")]).unwrap();
 

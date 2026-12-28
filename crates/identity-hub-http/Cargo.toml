@@ -18,7 +18,7 @@ identity-hub-contreforts = { path = "../identity-hub-contreforts" }
 contreforts-core = { path = "../../vendor/contreforts-core" }
 ds-dcp-core-rs = { workspace = true }
 trusted-issuers-core = { workspace = true, optional = true }
-identity-hub-vault-oxnative = { path = "../identity-hub-vault-oxnative", optional = true }
+identity-hub-vault-oxdb = { path = "../identity-hub-vault-oxdb", optional = true }
 axum = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }
@@ -39,7 +39,7 @@ chrono = { workspace = true }
 rand = { workspace = true }
 
 [features]
-default = ["vc11", "oid4vci", "vault-oxnative"]
+default = ["vc11", "oid4vci", "vault-oxdb"]
 # OpenID for Verifiable Credential Issuance: the issuer's and the wallet's
 # endpoints and their settings. On by default; without it the hub
 # issues and receives credentials over DCP only.
@@ -54,10 +54,10 @@ vc11 = ["identity-hub-core/vc11"]
 # trusted-issuers-core.
 trusted-issuers-registry = ["dep:trusted-issuers-core"]
 # Identity keys, issuer state and received credentials kept across restarts in an
-# encrypted oxnative vault (`IDENTITY_HUB_VAULT_PATH`, `IDENTITY_HUB_VAULT_KEY_FILE`).
+# encrypted contreforts-oxdb vault (`IDENTITY_HUB_VAULT_PATH`, `IDENTITY_HUB_VAULT_KEY_FILE`).
 # On by default; without it the hub refuses those settings, and all of that is lost
-# at each restart. The settings are in an oxnative store of their own either way.
-vault-oxnative = ["dep:identity-hub-vault-oxnative"]
+# at each restart. The settings are in a contreforts-oxdb store of their own either way.
+vault-oxdb = ["dep:identity-hub-vault-oxdb"]
 
 [dev-dependencies]
 # Runs the real `eclipsedataspacetck/dcp-tck-runtime` container in

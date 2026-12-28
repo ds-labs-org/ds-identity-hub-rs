@@ -324,8 +324,8 @@ what stays project-specific, and why:**
   query from untrusted input.
 
 **Not a durability upgrade** (since 2026-12-25 the vault saves the credentials,
-see "Persistent received credentials"): `CredentialGraph::open_in_memory()` opens an
-Oxigraph store with no on-disk backing, exactly mirroring
+see "Persistent received credentials"): `CredentialGraph::open_in_memory()` opens a
+store with no on-disk backing, exactly mirroring
 `ds-sql-dps-rs/config-graph::ConfigGraph::open_in_memory`'s own doc
 comment ("there is no on-disk persistence requirement this small a config
 warrants yet"). See "No durable storage, but real semantic structure now"
@@ -1046,12 +1046,12 @@ they are settings: see "Where the settings are".)
   `CredentialStore` (Storage API) and the accepted-offer record
   (Credential Offer API) are no longer a bare `Vec`/no-structure blob: a
   stored credential batch and an accepted offer are now real RDF triples in
-  an embedded Oxigraph store (`identity-hub-graph`), addressed by blank
+  an embedded contreforts-oxdb store (`identity-hub-graph`), addressed by blank
   node, queryable via SPARQL, and reachable through Contreforts' generic
   connector interface (`identity-hub-contreforts`) - see "Provenance:
   Contreforts" below for the full design. This is **not** a durability
   upgrade, and is not meant to be read as one: the graph is opened with
-  `Store::new()` (Oxigraph's in-memory backend), never persisted to disk,
+  `Store::new()` (in memory), never persisted to disk,
   and still lives and dies with the process - exactly like the Issuer
   Service's own request-tracking table, which this change does not touch
   (correction, 2026-09-20: that table was a bare `HashMap` when this bullet
@@ -1194,10 +1194,8 @@ writes. The README, "Settings", says how to use it. Decisions:
   of the settings.
 - **The store is closed once read**, so settings can be changed while the hub
   runs, for its next start.
-- **oxnative always.** `contreforts-config` stores in it, through the Oxigraph fork
-  of the workspace's `Cargo.toml`, so a build without the `vault-oxnative` feature
-  has it as well. The vault's, the fork's and `contreforts-config`'s revisions
-  must be the same, or the program has several copies of it.
+- **contreforts-oxdb always.** `contreforts-config` stores in it, so a build
+  without the `vault-oxdb` feature has it as well.
 
 ## Persistent identity keys
 
@@ -1206,29 +1204,28 @@ writes. The README, "Settings", says how to use it. Decisions:
 `load_or_create(did)`. Two implementations:
 
 - `EphemeralKeys` (default): a new key each time, never stored.
-- `identity-hub-vault-oxnative`, behind the `vault-oxnative` feature (on by
-  default since 2026-12-25): one record per DID in an encrypted
-  [oxnative](https://github.com/ds-labs-org/oxnative) column family.
+- `identity-hub-vault-oxdb`, behind the `vault-oxdb` feature (on by default):
+  a [contreforts-oxdb](https://github.com/contreforts-ai/contreforts-oxdb)
+  store, encrypted as a whole, with one graph per DID.
 
 Decisions:
 
 - **Fail closed.** A missing or wrong vault key, an unreadable record or a
   vault opened by another process stops the hub. It never falls back to a
-  new key, which would silently change a published identity. A vault that lost
-  its beginning to a damaged journal is refused too, since 2026-12-26: restore
-  a backup. **One exception, not fixed yet**: damage nearer the end of the
-  engine's journal, which holds all of a small vault, can lose what follows it
-  without an error
-  ([oxnative#33](https://github.com/ds-labs-org/oxnative/issues/33)): records,
-  or the key of a DID.
+  new key, which would silently change a published identity. The engine
+  refuses a damaged file, except at the end of its log: it can't tell a damaged
+  last change from one that a crash interrupted. It puts it aside, and the hub
+  warns at startup. If a key is missing then, the hub stops.
 - **Durable before use.** A new key is synced to disk before it signs
   anything or appears in a DID document.
-- **oxnative directly, not the Oxigraph fork.** A key store is key-value.
-  The fork's vaulted graphs are not wired into its public API yet, and this
-  crate doesn't wait for them.
-- **A new vault can't be opened by hubs before 2026-12-27**: its values are bound
-  to a random id of the store, so none can be moved from another vault. Older
-  vaults keep opening, unbound. The same goes for the store of the settings.
+- **The same engine as the settings** (2026-12-28), before
+  [oxnative](https://github.com/ds-labs-org/oxnative). A key store is key-value,
+  so a graph store does more than needed, but one engine is less to audit
+  and to keep up to date than two. The vault of contreforts-oxdb itself has not
+  been audited yet.
+- **Vaults on oxnative are refused**, and converted once by
+  `contreforts-oxdb-convert`, so that the hub doesn't contain both engines. The
+  settings are converted the same way: see the README, "Upgrading".
 - **The vault key comes from a file** of 32 bytes, refused if "others" have
   any access to it. Group access is allowed.
 - **The key is in this process's memory** while it runs. Signing outside the
@@ -1250,10 +1247,6 @@ earlier ones impossible to revoke, and gave their list indexes to others.
 also gives the `RecordStore` of a DID. All records are read once, at startup,
 before anything is served; the hub then works in memory (`identity-hub-http`'s
 `persistence.rs`). So starting takes longer the more records there are.
-
-The values are read while iterating over the keys. Looking each key up instead
-is 25 times slower in a large table that was never compacted, which the hub
-used to avoid by compacting the vault at each start.
 
 Decisions:
 
@@ -1288,10 +1281,8 @@ Decisions:
   credentials of one hour, some 18,700 issued a day. Processes that ended as
   long ago go too, unless a credential still refers to them. Holders stay: they
   are decisions.
-- **One column family for keys and records.** oxnative fixes the set of
-  encrypted column families when a vault is created, so another one would lock
-  out existing vaults. Record keys are in clear, so they are sequence numbers;
-  the ids are in the encrypted part.
+- **Numbered records.** Each has a number, which keeps them in the order they
+  were created.
 
 Limits:
 
@@ -1301,9 +1292,8 @@ Limits:
 - **A clock far ahead deletes records too early**, by more than the retention
   past a credential's expiry. Once the clock is right again, a revoked one is
   valid again and can't be revoked. Keep the clock synchronized.
-- **A deleted record stays on disk, encrypted**, until the engine rewrites its
-  files, which can take some 100 MB of new writes: a quiet hub may never get there.
-  Whoever has the vault, or a backup, and its key can still read it.
+- **A deleted record stays on disk, encrypted**, for a day at most while the
+  hub runs. Whoever has the vault, or a backup, and its key can still read it.
 - OID4VCI offers, access tokens and nonces are not saved: they last ten minutes
   at most, and an offer not yet redeemed has to be made again. Nor is
   the cache of `jti` values already seen.
@@ -1368,8 +1358,8 @@ Limits:
 - **The limit counts deliveries, not bytes.** One can have 2 MB, so a trusted issuer
   can fill some 4 GB, on disk and in memory, which a restart no longer empties.
 - **A deleted credential stays on disk, encrypted**, as the issuer's records do.
-- **Memory of deleted credentials is not given back** until a restart: Oxigraph's
-  in-memory store keeps what is removed from it.
+- **Memory of deleted credentials is given back late**, when the in-memory store has
+  enough changes to compact itself.
 - Accepted credential offers (`POST /offers`) are not saved: nothing acts on them yet.
 - As for the issuer, the records follow the `IDENTITY_HUB_DID_HOST`, and restoring a backup loses
   the credentials received since.
@@ -1907,7 +1897,7 @@ ds-identity-hub-rs/
         saved_credential_store.rs
                             A store loaded from its records is the same, cap
                             included; what can't be saved isn't kept.
-    identity-hub-graph/    Embedded Oxigraph RDF store: accepted credential
+    identity-hub-graph/    Embedded RDF store: accepted credential
                             batches and accepted credential offers as real,
                             SPARQL-addressable triples. Own domain types
                             (CredentialBatch/CredentialEntry/AcceptedOffer),

@@ -16,7 +16,7 @@
 //! deny-by-default trusted-issuer posture (the audit's Storage API HIGH,
 //! already fixed) narrows *who* can drive them, not *how much*: one
 //! configured, genuinely trusted counterparty - or one whose key has been
-//! compromised - can still push this process's in-memory Oxigraph store to
+//! compromised - can still push this process's in-memory store to
 //! whatever size it likes, and each batch costs far more than the request
 //! that carried it.
 //!

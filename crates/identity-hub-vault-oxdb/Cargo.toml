@@ -1,0 +1,23 @@
+[package]
+name = "identity-hub-vault-oxdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Persistent identity keys, issuer state and received credentials for ds-identity-hub-rs, encrypted at rest in a contreforts-oxdb vault."
+
+[dependencies]
+ds-dcp-core-rs = { workspace = true }
+identity-hub-core = { path = "../identity-hub-core", default-features = false }
+base64 = { workspace = true }
+contreforts-oxdb = { workspace = true, features = ["vault"] }
+tracing = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = "3"
+
+# To make a write fail.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { version = "1", features = ["process"] }

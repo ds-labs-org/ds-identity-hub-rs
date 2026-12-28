@@ -4,7 +4,7 @@
 //!
 //! The hub is called through its routers, without a listener, so that dropping
 //! it closes its vault. Its holders are real HTTP services.
-#![cfg(feature = "vault-oxnative")]
+#![cfg(feature = "vault-oxdb")]
 
 use std::io::Read;
 use std::path::Path;
@@ -25,7 +25,7 @@ use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
 use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use identity_hub_http::config::HolderApproval;
 use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_vault, start_tasks};
-use identity_hub_vault_oxnative::OxnativeVault;
+use identity_hub_vault_oxdb::OxdbVault;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -59,10 +59,10 @@ fn config(approval: HolderApproval) -> Config {
 }
 
 /// Opens the vault, once the hub that had it is gone.
-fn open_vault(dir: &Path) -> OxnativeVault {
+fn open_vault(dir: &Path) -> OxdbVault {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        match OxnativeVault::open(&dir.join("vault"), &dir.join("key")) {
+        match OxdbVault::open(&dir.join("vault"), &dir.join("key")) {
             Ok(vault) => return vault,
             Err(e) => assert!(Instant::now() < deadline, "{e}"),
         }

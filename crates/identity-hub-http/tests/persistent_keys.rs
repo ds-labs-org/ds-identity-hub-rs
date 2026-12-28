@@ -1,6 +1,6 @@
-//! With the `vault-oxnative` feature, a hub restarted on the same vault is
+//! With the `vault-oxdb` feature, a hub restarted on the same vault is
 //! the same identity: same DID document, and what it signed still verifies.
-#![cfg(feature = "vault-oxnative")]
+#![cfg(feature = "vault-oxdb")]
 
 use std::path::Path;
 
@@ -8,7 +8,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::Request;
 use dcp_core::{jwk_to_verifying_key, sign_jws, verify_jws_signature};
 use identity_hub_http::{Config, Mode, build, build_with_vault};
-use identity_hub_vault_oxnative::OxnativeVault;
+use identity_hub_vault_oxdb::OxdbVault;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -25,7 +25,7 @@ fn config() -> Config {
 /// Boots a hub on the vault, returns its DID document and a token
 /// signed with its own key, then shuts it down.
 async fn run(dir: &Path) -> (Value, String) {
-    let vault = OxnativeVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
+    let vault = OxdbVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
     let (state, router) = build_with_vault(config(), &vault).unwrap();
     let token = sign_jws(
         &json!({"iss": state.identity.own_did()}),
