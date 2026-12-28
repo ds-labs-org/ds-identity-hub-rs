@@ -159,8 +159,8 @@ fn missing_feature(name: &str) -> Option<&'static str> {
     let of = |prefix| name[PREFIX.len()..].starts_with(prefix);
     if of("OID4VCI_") && !cfg!(feature = "oid4vci") {
         Some("oid4vci")
-    } else if of("VAULT_") && !cfg!(feature = "vault-oxnative") {
-        Some("vault-oxnative")
+    } else if of("VAULT_") && !cfg!(feature = "vault-oxdb") {
+        Some("vault-oxdb")
     } else if of("TRUSTED_ISSUERS_REGISTRY") && !cfg!(feature = "trusted-issuers-registry") {
         Some("trusted-issuers-registry")
     } else {
@@ -443,7 +443,7 @@ mod tests {
             assert_eq!(registry.did, "did:web:r");
         }
         let files = vault.map(|v| (v.path, v.key_file));
-        let expected = cfg!(feature = "vault-oxnative").then(|| ("/v".into(), "/k".into()));
+        let expected = cfg!(feature = "vault-oxdb").then(|| ("/v".into(), "/k".into()));
         assert_eq!(files, expected);
 
         let shown = show(env.with(&[])).unwrap();
@@ -555,7 +555,7 @@ mod tests {
     }
 
     /// Elsewhere it would be another vault, so another identity.
-    #[cfg(feature = "vault-oxnative")]
+    #[cfg(feature = "vault-oxdb")]
     #[test]
     fn the_vault_does_not_depend_on_where_the_hub_starts() {
         for (vault, key) in [("v", "/k"), ("/v", "k")] {

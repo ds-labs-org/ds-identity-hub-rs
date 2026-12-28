@@ -35,16 +35,16 @@ fn variables() -> anyhow::Result<BTreeMap<String, String>> {
     Ok(variables)
 }
 
-#[cfg(feature = "vault-oxnative")]
+#[cfg(feature = "vault-oxdb")]
 fn open_vault(
     files: &VaultFiles,
 ) -> Result<Box<dyn Vault>, identity_hub_core::keys::KeyStoreError> {
-    let vault = identity_hub_vault_oxnative::OxnativeVault::open(&files.path, &files.key_file)?;
+    let vault = identity_hub_vault_oxdb::OxdbVault::open(&files.path, &files.key_file)?;
     Ok(Box::new(vault))
 }
 
 /// `settings` lets no build without the feature get here.
-#[cfg(not(feature = "vault-oxnative"))]
+#[cfg(not(feature = "vault-oxdb"))]
 fn open_vault(_: &VaultFiles) -> Result<Box<dyn Vault>, String> {
     Err("this build has no vault".to_string())
 }

@@ -51,21 +51,21 @@ jobs:
       - name: Run tests (trusted-issuers-registry feature)
         run: cargo test -p identity-hub-http --features trusted-issuers-registry
 
-      # VC 1.1 (`vc11`), OID4VCI (`oid4vci`) and the vault (`vault-oxnative`)
+      # VC 1.1 (`vc11`), OID4VCI (`oid4vci`) and the vault (`vault-oxdb`)
       # are default features the hub must also work without. `--workspace` would
       # turn them back on.
       - name: Run clippy (with only some of the default features)
         run: |
-          for features in vc11,oid4vci oid4vci,vault-oxnative vc11,vault-oxnative ""; do
+          for features in vc11,oid4vci oid4vci,vault-oxdb vc11,vault-oxdb ""; do
             cargo clippy -p identity-hub-core -p identity-hub-http --all-targets --no-default-features --features "$features" -- -D warnings
           done
 
       - name: Run tests (without the default features)
         run: cargo test -p identity-hub-core -p identity-hub-http --no-default-features
 
-      # Not "no oxnative": contreforts-config keeps the settings in it.
+      # Not "no contreforts-oxdb": contreforts-config keeps the settings in it.
       - name: A build without the vault does not have it
-        run: "! cargo tree -e normal -p identity-hub-http --no-default-features | grep -q identity-hub-vault-oxnative"
+        run: "! cargo tree -e normal -p identity-hub-http --no-default-features | grep -q identity-hub-vault-oxdb"
 
   dcp-tck:
     name: DCP TCK conformance (Credential Service scope)

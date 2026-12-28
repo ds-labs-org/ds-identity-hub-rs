@@ -130,8 +130,7 @@ IDENTITY_HUB_VAULT_KEY_FILE=/etc/identity-hub/vault.key \
 ```
 
 The settings are kept without it (see "Settings"). One vault
-per running hub, on a local disk: on NFS, a killed hub could leave
-a file that stops the vault from opening. Back up the vault and the key file
+per running hub, on a local disk. Back up the vault and the key file
 separately: together they give the private keys, and without the key file the
 identities are lost.
 
@@ -139,6 +138,19 @@ identities are lost.
 credentials again. It also loses the credentials received since. If a change can't
 be saved (a full disk), the hub answers `500` and refuses all changes until it is
 restarted.
+
+**Upgrading from a version before 2026-12-28:** the hub changed its storage engine, and
+refuses the old settings store and the old vault. Convert each once, with the hub
+stopped. The key files stay the same, and the old directories are only read:
+
+```sh
+cargo install --locked --git https://github.com/contreforts-ai/contreforts-oxdb contreforts-oxdb-convert
+contreforts-oxdb-convert config <settings store> <new settings store> --key <its key file>
+contreforts-oxdb-convert hub-vault <vault> <new vault> --key <its key file>
+```
+
+Then move the new directories to the place of the old ones, and delete the old ones once
+the hub works: they hold the same keys.
 
 See [`ARCHITECTURE.md`](ARCHITECTURE.md) for exactly what's implemented,
 simplified, or out of scope, and for a real, date-stamped conformance run
@@ -426,14 +438,14 @@ Three Cargo features are on by default, and can be left out of a build:
 |---|---|
 | `vc11` | VC 2.0 credentials only |
 | `oid4vci` | DCP only: neither the issuer's nor the wallet's OID4VCI endpoints exist, and the hub refuses the `IDENTITY_HUB_OID4VCI_*` settings |
-| `vault-oxnative` | nothing is kept across restarts, and the hub refuses the `IDENTITY_HUB_VAULT_*` settings. The settings themselves are still kept, in an encrypted store of the same kind |
+| `vault-oxdb` | nothing is kept across restarts, and the hub refuses the `IDENTITY_HUB_VAULT_*` settings. The settings themselves are still kept, in an encrypted store of the same kind |
 
 `--no-default-features` leaves them all out; name those to keep:
 
 ```sh
 cargo build --release -p identity-hub-http --no-default-features                                    # none
-cargo build --release -p identity-hub-http --no-default-features --features oid4vci,vault-oxnative  # no VC 1.1
-cargo build --release -p identity-hub-http --no-default-features --features vc11,vault-oxnative     # no OID4VCI
+cargo build --release -p identity-hub-http --no-default-features --features oid4vci,vault-oxdb      # no VC 1.1
+cargo build --release -p identity-hub-http --no-default-features --features vc11,vault-oxdb         # no OID4VCI
 cargo build --release -p identity-hub-http --no-default-features --features vc11,oid4vci            # no vault
 ```
 

@@ -1,4 +1,4 @@
-//! The credential graph for `ds-identity-hub-rs`: an embedded Oxigraph RDF
+//! The credential graph for `ds-identity-hub-rs`: an embedded RDF
 //! store for accepted `CredentialMessage` batches (the Storage API's
 //! backing store) and accepted `CredentialOfferMessage`s, decomposed into
 //! real triples - addressed by IRI/blank node and queried via SPARQL,

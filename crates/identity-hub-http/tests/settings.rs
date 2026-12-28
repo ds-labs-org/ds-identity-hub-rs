@@ -81,7 +81,7 @@ async fn it_starts_with_the_settings_that_were_imported() {
     place.import(&[("IDENTITY_HUB_DID_HOST", "next.example")]);
 }
 
-#[cfg(feature = "vault-oxnative")]
+#[cfg(feature = "vault-oxdb")]
 #[tokio::test]
 async fn the_vault_it_was_told_of_keeps_its_keys() {
     let place = Place::new();

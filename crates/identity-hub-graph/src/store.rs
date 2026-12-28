@@ -1,4 +1,4 @@
-//! The credential graph: an embedded, physically-local Oxigraph store
+//! The credential graph: an embedded, physically-local store
 //! holding one triple per fact about an accepted `CredentialMessage` batch
 //! or an accepted `CredentialOfferMessage` - real RDF triples, addressable
 //! by IRI and queryable via SPARQL, not a `Vec`/`HashMap` blob. Follows
@@ -21,7 +21,7 @@
 //! injection into the SPARQL text itself. This store sidesteps both:
 //! every batch/credential/offer *attribute* (`issuerPid`, `status`,
 //! `credentialType`, the JSON payload, ...) is stored and matched as a
-//! plain RDF literal via Oxigraph's typed term constructors, never
+//! plain RDF literal via typed term constructors, never
 //! interpolated as a bare string into a query; only the small, fixed set
 //! of vocabulary predicates and classes below (all static Rust string
 //! constants this crate controls) ever become `NamedNode`s. The one
@@ -33,9 +33,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use oxigraph::model::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNodeRef, Quad, Term};
-use oxigraph::sparql::{QueryResults, QuerySolution, SparqlEvaluator};
-use oxigraph::store::Store;
+use contreforts_oxdb::model::{
+    BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNodeRef, Quad, Term,
+};
+use contreforts_oxdb::spareval::{QueryEvaluationError, QueryResults, QuerySolution};
+use contreforts_oxdb::{QueryError, StorageError, Store, UpdateError};
 use uuid::Uuid;
 
 use crate::model::{
@@ -47,15 +49,15 @@ use crate::vocab::{DS, VC, ds, rdf, vc, xsd};
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialGraphError {
     #[error("invalid IRI: {0}")]
-    Iri(#[from] oxigraph::model::IriParseError),
+    Iri(#[from] contreforts_oxdb::model::IriParseError),
     #[error("store error: {0}")]
-    Storage(#[from] oxigraph::store::StorageError),
+    Storage(#[from] StorageError),
     #[error("SPARQL query failed: {0}")]
-    Query(#[from] oxigraph::sparql::QueryEvaluationError),
-    #[error("SPARQL query failed to parse: {0}")]
-    Syntax(#[from] oxigraph::sparql::SparqlSyntaxError),
+    Query(#[from] QueryError),
+    #[error("SPARQL query failed: {0}")]
+    Evaluation(#[from] QueryEvaluationError),
     #[error("SPARQL update failed: {0}")]
-    Update(#[from] oxigraph::sparql::UpdateEvaluationError),
+    Update(#[from] UpdateError),
 }
 
 /// The maximum number of accepted `CredentialMessage` batches
@@ -78,7 +80,7 @@ pub const MAX_CREDENTIAL_BATCHES: usize = 2048;
 /// (`POST /offers`) but land in the same store and were equally unbounded.
 pub const MAX_ACCEPTED_OFFERS: usize = 2048;
 
-/// The credential graph: an embedded, in-process Oxigraph store. In-memory
+/// The credential graph: an embedded, in-process store. In-memory
 /// (`identity_hub_core::store::CredentialStore` saves the batches elsewhere)
 /// and process-lifetime only, by the same deliberate MVP call
 /// `ds-sql-dps-rs/config-graph`'s own `open_in_memory` doc comment makes -
@@ -116,7 +118,7 @@ impl CredentialGraph {
     /// Opens a fresh, empty, in-process store.
     pub fn open_in_memory() -> Result<Self, CredentialGraphError> {
         Ok(Self {
-            store: Store::new()?,
+            store: Store::new(),
             next_order: AtomicU64::new(0),
         })
     }
@@ -180,18 +182,11 @@ impl CredentialGraph {
                    OPTIONAL {{ ?node <{child_predicate}> ?child . ?child ?cp ?co . }}
                }}"#
         );
-        SparqlEvaluator::new()
-            .parse_update(&update)?
-            .on_store(&self.store)
-            .execute()?;
-        Ok(())
+        Ok(self.store.update(&update)?)
     }
 
     fn select(&self, query: &str) -> Result<Vec<QuerySolution>, CredentialGraphError> {
-        let results = SparqlEvaluator::new()
-            .parse_query(query)?
-            .on_store(&self.store)
-            .execute()?;
+        let results = self.store.query(query)?;
         let QueryResults::Solutions(solutions) = results else {
             return Ok(Vec::new());
         };
@@ -333,9 +328,7 @@ impl CredentialGraph {
             ));
         }
 
-        for quad in &quads {
-            self.store.insert(quad)?;
-        }
+        self.store.extend(quads)?;
         self.trim_oldest(
             &ds("CredentialBatch"),
             &ds("hasCredential"),
@@ -578,9 +571,7 @@ impl CredentialGraph {
                 ));
             }
         }
-        for quad in &quads {
-            self.store.insert(quad)?;
-        }
+        self.store.extend(quads)?;
         self.trim_oldest(
             &ds("AcceptedCredentialOffer"),
             &ds("offersCredential"),
@@ -835,13 +826,13 @@ mod tests {
             credentials: vec![entry("A"), entry("B")],
         };
         let first = graph.add_batch(batch("1")).unwrap();
-        let quads = graph.store.len().unwrap();
+        let quads = graph.store.len();
         let second = graph.add_batch(batch("2")).unwrap();
 
         graph.remove_batches(&[second, "unknown".into()]).unwrap();
-        assert_eq!(graph.store.len().unwrap(), quads);
+        assert_eq!(graph.store.len(), quads);
         assert_eq!(graph.batches().unwrap()[0].id, first);
         graph.remove_batches(&[first]).unwrap();
-        assert!(graph.store.is_empty().unwrap());
+        assert!(graph.store.is_empty());
     }
 }
