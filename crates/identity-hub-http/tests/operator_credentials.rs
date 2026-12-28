@@ -1,89 +1,45 @@
 //! 2026-10-16 project audit, finding C1 (CRITICAL), pinned against the
-//! **real binary**: `--sts-client-secret` used to default to the DCP TCK's
-//! public `tck-secret`. On a hub started without it, anyone could mint STS
+//! **real binary**: the client secret of the STS used to default to the DCP
+//! TCK's public `tck-secret`. On a hub started without it, anyone could mint STS
 //! tokens (and read every stored credential through the Presentation API)
 //! or create OID4VCI offers (and get credentials signed by this issuer).
 //!
-//! Now the binary refuses to start without an operator secret, and the
+//! Now there are no settings, and so no hub, without an operator secret, and the
 //! TCK pair opens nothing on a hub configured with its own.
 
-use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+mod common;
 
+use common::program::{Place, free_port, text};
 use serde_json::Value;
-use tokio::net::TcpListener;
 
 const SECRET: &str = "operator-secret-for-this-test";
 
-/// Kills the spawned binary when the test ends, however it ends.
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-async fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").await.expect("free port");
-    probe.local_addr().expect("local addr").port()
-}
-
-fn hub(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_identity-hub"));
-    command
-        .args(args)
-        .env_remove("IDENTITY_HUB_STS_CLIENT_SECRET")
-        .env_remove("IDENTITY_HUB_ADMIN_TOKEN");
-    command
-}
-
-/// Boots `issuer-service` with `extra` flags and waits until it answers.
-async fn spawn_issuer(extra: &[&str]) -> (ChildGuard, String) {
-    let port = free_port().await;
-    let bind = format!("127.0.0.1:{port}");
-    let mut args = vec!["issuer-service", "--bind", &bind];
-    args.extend_from_slice(extra);
-    let child = hub(&args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the identity-hub binary starts");
-    let guard = ChildGuard(child);
-    let base = format!("http://{bind}");
-    for _ in 0..150 {
-        if let Ok(response) = reqwest::get(format!("{base}/metadata")).await
-            && response.status().is_success()
-        {
-            return (guard, base);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the identity-hub binary never became ready on {base}");
-}
-
 #[test]
-fn the_binary_refuses_to_start_without_an_operator_secret() {
+fn there_is_no_hub_without_an_operator_secret() {
     for mode in ["credential-service", "issuer-service"] {
-        let output = hub(&[mode, "--bind", "127.0.0.1:0"])
-            .output()
-            .expect("the identity-hub binary runs");
-        assert!(
-            !output.status.success(),
-            "{mode} started with no --sts-client-secret"
-        );
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(
-            stderr.contains("--sts-client-secret"),
-            "{mode}: the error names the missing flag: {stderr}"
-        );
+        let place = Place::new();
+        for secret in [&[][..], &[("IDENTITY_HUB_STS_CLIENT_SECRET", " ")]] {
+            let given = [&[("IDENTITY_HUB_MODE", mode)], secret].concat();
+            let refused = place.run(&["config", "import"], &given);
+            assert!(!refused.status.success(), "{mode}: no secret needed");
+            let said = text(&refused.stderr);
+            assert!(said.contains("IDENTITY_HUB_STS_CLIENT_SECRET"), "{said}");
+        }
+        assert!(!place.run(&[], &[]).status.success(), "{mode} started");
     }
 }
 
 #[tokio::test]
 async fn the_tck_credentials_open_nothing_on_a_configured_hub() {
-    let (_hub, base) = spawn_issuer(&["--sts-client-secret", SECRET]).await;
+    let place = Place::new();
+    let bind = format!("127.0.0.1:{}", free_port().await);
+    place.import(&[
+        ("IDENTITY_HUB_MODE", "issuer-service"),
+        ("IDENTITY_HUB_BIND", &bind),
+        ("IDENTITY_HUB_STS_CLIENT_SECRET", SECRET),
+    ]);
+    let base = format!("http://{bind}");
+    let _hub = place.start(&format!("{base}/metadata")).await;
     let client = reqwest::Client::new();
     let issuer_did = client
         .get(format!("{base}/metadata"))

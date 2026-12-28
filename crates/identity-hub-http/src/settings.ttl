@@ -1,0 +1,37 @@
+# The settings of the hub, each named as the variable that
+# `identity-hub config import` reads it from: `hub:didHost` is
+# `IDENTITY_HUB_DID_HOST`. What they mean is in the README.
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix contreforts: <https://contreforts.ds-labs.org/ontologies/declaration#> .
+@prefix hub:         <https://ds42.org/ontologies/ds-identity-hub-rs/config#> .
+
+hub:IdentityHubSettingsShape a sh:NodeShape ;
+    sh:targetClass hub:IdentityHubSettings ;
+    sh:property [ sh:path hub:mode ; sh:name "IDENTITY_HUB_MODE" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:bind ; sh:name "IDENTITY_HUB_BIND" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:didHost ; sh:name "IDENTITY_HUB_DID_HOST" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:stsClientId ; sh:name "IDENTITY_HUB_STS_CLIENT_ID" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:stsClientSecret ; sh:name "IDENTITY_HUB_STS_CLIENT_SECRET" ; sh:datatype xsd:string ; sh:maxCount 1 ;
+                  contreforts:secret true ] ;
+    sh:property [ sh:path hub:scopePattern ; sh:name "IDENTITY_HUB_SCOPE_PATTERN" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:insecureHttp ; sh:name "IDENTITY_HUB_INSECURE_HTTP" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:trustedIssuerDids ; sh:name "IDENTITY_HUB_TRUSTED_ISSUER_DIDS" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:trustedIssuersRegistry ; sh:name "IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:trustedIssuersRegistryDid ; sh:name "IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY_DID" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:knownHolderPids ; sh:name "IDENTITY_HUB_KNOWN_HOLDER_PIDS" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:allowResolveHosts ; sh:name "IDENTITY_HUB_ALLOW_RESOLVE_HOSTS" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:oid4vciClientId ; sh:name "IDENTITY_HUB_OID4VCI_CLIENT_ID" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:oid4vciOfferEndpoint ; sh:name "IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:oid4vciOfferTxCode ; sh:name "IDENTITY_HUB_OID4VCI_OFFER_TX_CODE" ; sh:datatype xsd:string ; sh:maxCount 1 ;
+                  contreforts:secret true ] ;
+    sh:property [ sh:path hub:extraRootCerts ; sh:name "IDENTITY_HUB_EXTRA_ROOT_CERTS" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:adminBind ; sh:name "IDENTITY_HUB_ADMIN_BIND" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:adminToken ; sh:name "IDENTITY_HUB_ADMIN_TOKEN" ; sh:datatype xsd:string ; sh:maxCount 1 ;
+                  contreforts:secret true ] ;
+    sh:property [ sh:path hub:participantContextId ; sh:name "IDENTITY_HUB_PARTICIPANT_CONTEXT_ID" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:holderApproval ; sh:name "IDENTITY_HUB_HOLDER_APPROVAL" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:issuerConfig ; sh:name "IDENTITY_HUB_ISSUER_CONFIG" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:credentialRetentionDays ; sh:name "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:vaultPath ; sh:name "IDENTITY_HUB_VAULT_PATH" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:vaultKeyFile ; sh:name "IDENTITY_HUB_VAULT_KEY_FILE" ; sh:datatype xsd:string ; sh:maxCount 1 ] .

@@ -339,7 +339,7 @@ pub struct AppState {
     /// The trusted issuers registry this service trusts issuers through,
     /// when `Config::trusted_issuers_registry` is set (see
     /// `crate::registry_trust`); `None` keeps the static
-    /// `--trusted-issuer-did` list.
+    /// `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list.
     #[cfg(feature = "trusted-issuers-registry")]
     pub registry_trust: Option<RegistryTrust>,
     /// `jti` values already accepted by `crate::auth::verify_bearer_token`,
@@ -527,12 +527,11 @@ fn http_client(config: &Config, redirects: reqwest::redirect::Policy) -> reqwest
             std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         )
         .redirect(redirects);
-    // Operator-supplied trust anchors (`--extra-root-cert`), added to -
+    // Operator-supplied trust anchors (`IDENTITY_HUB_EXTRA_ROOT_CERTS`), added to -
     // never replacing - the built-in web roots.
     for pem in &config.extra_root_certs {
-        let certificate =
-            reqwest::Certificate::from_pem(pem).expect("--extra-root-cert is a PEM certificate");
-        http = http.add_root_certificate(certificate);
+        http = crate::config::add_root_certs(http, pem)
+            .expect("extra_root_certs has PEM certificates");
     }
     http.build()
         .expect("reqwest client with a static host.docker.internal override builds")

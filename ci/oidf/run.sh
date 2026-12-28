@@ -52,16 +52,20 @@ echo "==> Starting the conformance suite"
 IMAGE_TAG="$SUITE_TAG" compose up -d
 
 echo "==> Starting the hub as an OID4VCI wallet"
-"$REPO/target/release/identity-hub" credential-service \
-    --bind "0.0.0.0:${HUB_PORT}" \
-    --did-host "host.docker.internal:${HUB_PORT}" \
-    --allow-resolve-host localhost.emobix.co.uk \
-    --oid4vci-client-id "$CLIENT_ID" \
-    --sts-client-secret "$(openssl rand -hex 16)" \
-    --oid4vci-offer-endpoint \
-    --oid4vci-offer-tx-code "$TX_CODE" \
-    --extra-root-cert "$OIDF_CERT_DIR/ca.crt" \
-    > "$WORK/hub.log" 2>&1 &
+rm -rf "$WORK/hub-config" "$WORK/hub-config.key"
+(umask 077; head -c 32 /dev/urandom > "$WORK/hub-config.key")
+export CONFIG_STORE_PATH="$WORK/hub-config" CONFIG_STORE_KEY_FILE="$WORK/hub-config.key"
+IDENTITY_HUB_MODE=credential-service \
+IDENTITY_HUB_BIND="0.0.0.0:${HUB_PORT}" \
+IDENTITY_HUB_DID_HOST="host.docker.internal:${HUB_PORT}" \
+IDENTITY_HUB_ALLOW_RESOLVE_HOSTS=localhost.emobix.co.uk \
+IDENTITY_HUB_OID4VCI_CLIENT_ID="$CLIENT_ID" \
+IDENTITY_HUB_STS_CLIENT_SECRET="$(openssl rand -hex 16)" \
+IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT=true \
+IDENTITY_HUB_OID4VCI_OFFER_TX_CODE="$TX_CODE" \
+IDENTITY_HUB_EXTRA_ROOT_CERTS="$OIDF_CERT_DIR/ca.crt" \
+    "$REPO/target/release/identity-hub" config import
+"$REPO/target/release/identity-hub" > "$WORK/hub.log" 2>&1 &
 HUB_PID=$!
 
 cleanup() {

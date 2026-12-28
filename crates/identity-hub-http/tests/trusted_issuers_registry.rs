@@ -1,6 +1,6 @@
 //! The "Verify Trust" step backed by the dataspace's trusted issuers
 //! registry (`ds-trusted-issuers-registry-rs`) instead of the static
-//! `--trusted-issuer-did` list: the Credential Service fetches the
+//! `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` list: the Credential Service fetches the
 //! registry's signed snapshot, verifies it against the registry's own
 //! `did:web` document, and trusts an issuer only for the credential types
 //! its accreditation chain covers - both the caller delivering a
@@ -257,7 +257,7 @@ async fn an_issuer_the_registry_does_not_list_is_refused_even_if_statically_trus
     let issuer = spawn_identity("issuer").await;
     let stranger = spawn_identity("stranger").await;
     let registry = spawn_registry(registry_trusting(&issuer)).await;
-    // With a registry configured, --trusted-issuer-did is not consulted.
+    // With a registry configured, IDENTITY_HUB_TRUSTED_ISSUER_DIDS is not consulted.
     let base = spawn_credential_service(&registry, vec![stranger.own_did().to_string()]).await;
     assert_eq!(
         deliver(

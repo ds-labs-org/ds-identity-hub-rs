@@ -8,7 +8,7 @@
 //! Everything here changes who gets credentials, so it must never share the
 //! public DCP listener's exposure: `crate::build_admin` returns this router
 //! only when an admin token is configured (deny by default - no token, no
-//! listener at all), and `main.rs` binds it on `--admin-bind`, loopback by
+//! listener at all), and `main.rs` binds it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
 //! default. Every request, including unknown paths, first passes
 //! [`require_admin_token`].
 //!
@@ -243,7 +243,7 @@ fn decode_participant_context(encoded: &str) -> Option<String> {
 }
 
 /// Single tenant: any `{pc}` that does not decode to this hub's own
-/// `--participant-context-id` is `404`, as if the context did not exist.
+/// `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID` is `404`, as if the context did not exist.
 async fn check_participant_context(
     State(state): State<Arc<AppState>>,
     AdminPath(params): AdminPath<HashMap<String, String>>,

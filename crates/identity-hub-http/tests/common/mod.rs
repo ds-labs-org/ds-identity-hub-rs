@@ -1,6 +1,8 @@
 //! VC 2.0 credentials and presentations for tests about something else.
 #![allow(dead_code)] // each test file uses its own part
 
+pub mod program;
+
 use dcp_core::{DcpKeyPair, decode_jws_unverified, now_secs, sign_jws};
 use serde_json::{Value, json};
 

@@ -17,7 +17,7 @@
 //! - **Credential definitions** replace the old hardcoded
 //!   `supported_credential`: CRUD, validation, and the public `/metadata` and
 //!   Credential Request API both read the same catalog.
-//! - **Holders and the approval policy** (`--holder-approval auto|manual`):
+//! - **Holders and the approval policy** (`IDENTITY_HUB_HOLDER_APPROVAL=auto|manual`):
 //!   a pending holder's request waits as `SUBMITTED` until an operator
 //!   approves or rejects it; the default `auto` keeps the DCP TCK flow
 //!   unchanged (immediate delivery).

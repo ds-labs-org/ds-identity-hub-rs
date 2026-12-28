@@ -738,7 +738,7 @@ pub const OID4VCI_HOLDER_PID: &str = "oid4vci";
 /// (2026-10-16 audit, E1), then signs it. The operator's pre-authorized
 /// offer stands in for holder approval (decided 2026-10-17), so a pending
 /// holder is served; but a rejected holder is refused, an unknown DID gets
-/// a holder record per `--holder-approval` (an offer authorizes this
+/// a holder record per `IDENTITY_HUB_HOLDER_APPROVAL` (an offer authorizes this
 /// redemption, not the DID's future DCP requests), and the credential gets
 /// a `DELIVERED` issuance process, an issued-credential record and a
 /// status-list entry, so the admin API lists it and can revoke it. A

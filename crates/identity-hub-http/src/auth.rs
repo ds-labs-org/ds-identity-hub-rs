@@ -71,7 +71,7 @@ pub enum AuthError {
     #[error("the trusted issuers registry's snapshot is unavailable, so no issuer is trusted: {0}")]
     TrustRegistryUnavailable(String),
     #[error(
-        "no trusted issuer is configured for this service - the Storage/Credential Offer API rejects every caller until at least one --trusted-issuer-did is given"
+        "no trusted issuer is configured for this service - the Storage/Credential Offer API rejects every caller until IDENTITY_HUB_TRUSTED_ISSUER_DIDS names one"
     )]
     NoTrustedIssuerConfigured,
     #[error("nested access token is not valid: {0}")]
@@ -204,10 +204,10 @@ pub async fn verify_bearer_token(
 /// `storage_write_default_posture.rs`): the whole rule collapses to "`iss`
 /// must be an element of `trusted_issuer_dids`", with an empty list
 /// trivially matching nothing - so a service booted with no
-/// `--trusted-issuer-did` at all trusts *nobody*, not everybody. The
+/// `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` at all trusts *nobody*, not everybody. The
 /// opt-in mechanism this replaces a permissive default with is unchanged:
 /// `Config::trusted_issuer_dids` / `Config::with_trusted_issuer_dids` /
-/// the repeatable `--trusted-issuer-did` CLI flag, which the real
+/// the setting `IDENTITY_HUB_TRUSTED_ISSUER_DIDS`, which the real
 /// `eclipse-dataspacetck/dcp-tck`'s own SUT configuration
 /// (`dataspacetck.did.issuer`) already uses explicitly - see
 /// `tests/dcp_tck.rs`.

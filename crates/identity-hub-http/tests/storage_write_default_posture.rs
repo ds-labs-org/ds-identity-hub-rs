@@ -3,8 +3,8 @@
 //! (`POST /credentials`) - two independent halves of one signing oracle.
 //!
 //! Half (a), **the default posture is "trust everyone"**:
-//! `Config::trusted_issuer_dids` ships empty (`main.rs`'s
-//! `--trusted-issuer-did` defaults to no values at all), and
+//! `Config::trusted_issuer_dids` ships empty (the setting
+//! `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` has no default), and
 //! `auth::check_trusted_issuer` reads an empty allow-list as "no restriction
 //! is configured", so a bare `cargo run -- credential-service` accepts a
 //! `CredentialMessage` from *any* party that can host a well-formed
@@ -61,84 +61,45 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::routing::get;
 use axum::{Json, Router};
+use common::program::{Place, Running, free_port};
 use identity_hub_core::identity::ServiceIdentity;
 use identity_hub_http::AppState;
 use identity_hub_http::config::{Config, Mode};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-/// Kills the spawned `identity-hub` binary when the test ends, however it
-/// ends (including a panicking assertion).
-struct ChildGuard(Child);
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 /// Boots the **real `identity-hub` binary** in Credential Service mode with
-/// no configuration beyond the one flag required to make it reachable on a
-/// free port: no `--trusted-issuer-did`, no `--known-holder-pid`, no
-/// `--allow-resolve-host`. Every other value - `did_host`
-/// (`localhost:<port>`), `insecure_http` (`true`), and both allow-lists
-/// (empty) - is whatever `main.rs`'s own clap defaults say it is, which is
-/// exactly what this test is about.
-async fn spawn_default_config_binary() -> (ChildGuard, String, String) {
-    // Take an ephemeral port from the OS, then release it so the binary can
-    // bind it itself (the binary has no "port 0, tell me what you got"
-    // mode - a real deployment always names its own port, since its own
-    // `did:web` identity embeds it).
-    let probe = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("reserve a free loopback port for the binary under test");
-    let port = probe
-        .local_addr()
-        .expect("bound listener has a local address")
-        .port();
-    drop(probe);
-
-    let child = Command::new(env!("CARGO_BIN_EXE_identity-hub"))
-        .args([
-            "credential-service",
-            "--bind",
-            &format!("127.0.0.1:{port}"),
-            // The one flag with no default (2026-10-16 audit, C1).
-            "--sts-client-secret",
-            "test-secret",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the identity-hub binary starts");
-    let guard = ChildGuard(child);
-
+/// no setting beyond those it can't do without and the one required to make it
+/// reachable on a free port: no trusted issuer, no known holder pid, no extra
+/// host. Every other value - `did_host` (`localhost:<port>`), `insecure_http`
+/// (`true`), and both allow-lists (empty) - is the settings' own default, which
+/// is exactly what this test is about.
+async fn spawn_default_config_binary() -> (Place, Running, String, String) {
+    let port = free_port().await;
+    let place = Place::new();
+    place.import(&[
+        ("IDENTITY_HUB_MODE", "credential-service"),
+        ("IDENTITY_HUB_BIND", &format!("127.0.0.1:{port}")),
+        // The secret with no default (2026-10-16 audit, C1).
+        ("IDENTITY_HUB_STS_CLIENT_SECRET", "test-secret"),
+    ]);
     let base = format!("http://127.0.0.1:{port}");
-    // `did_host` defaults to `localhost:<bind port>` (main.rs), so this is
-    // the DID an incoming Self-Issued ID Token must be addressed to.
+    let hub = place
+        .start(&format!("{base}/credential-service/did.json"))
+        .await;
+    // `did_host` defaults to `localhost:<bind port>`, so this is the DID an
+    // incoming Self-Issued ID Token must be addressed to.
     let own_did = format!("did:web:localhost%3A{port}:credential-service");
-    let ready_url = format!("{base}/credential-service/did.json");
-    for _ in 0..150 {
-        if let Ok(response) = reqwest::get(&ready_url).await
-            && response.status().is_success()
-        {
-            return (guard, base, own_did);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    panic!("the identity-hub binary never became ready on {base}");
+    (place, hub, base, own_did)
 }
 
 /// Boots this crate's real Credential Service in-process, with
 /// `trusted_issuer_dids` configured as given - an empty vector is exactly
-/// the posture `main.rs`'s CLI default produces.
+/// the posture the settings' default produces.
 async fn spawn_credential_service(trusted_issuer_dids: Vec<String>) -> (Arc<AppState>, String) {
     let config = Config::for_test(
         Mode::CredentialService,
@@ -266,7 +227,7 @@ async fn post(url: &str, bearer: &str, body: &Value) -> reqwest::Result<reqwest:
 /// side effect of being able to host a DID document.
 #[tokio::test]
 async fn default_config_storage_write_rejects_an_unrecognized_issuer() {
-    let (_binary, base, service_did) = spawn_default_config_binary().await;
+    let (_place, _binary, base, service_did) = spawn_default_config_binary().await;
     let stranger = spawn_caller_identity("stranger").await;
     let token = bearer_token(&stranger, &service_did);
 
@@ -289,7 +250,7 @@ async fn default_config_storage_write_rejects_an_unrecognized_issuer() {
 
 /// The same rule at the library level, so the semantics are pinned even
 /// where spawning a child process isn't practical: an empty
-/// `Config::trusted_issuer_dids` (what `main.rs`'s CLI default produces)
+/// `Config::trusted_issuer_dids` (what the settings' default produces)
 /// must mean "no issuer is trusted", not "every issuer is trusted".
 #[tokio::test]
 async fn empty_trusted_issuer_allowlist_rejects_an_unrecognized_issuer() {

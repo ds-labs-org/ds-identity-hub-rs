@@ -18,7 +18,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # vendor/contreforts-core is a workspace member; without it cargo
+          # The vendored crates are workspace members; without them cargo
           # cannot even load the workspace manifest.
           submodules: true
 
@@ -63,8 +63,9 @@ jobs:
       - name: Run tests (without the default features)
         run: cargo test -p identity-hub-core -p identity-hub-http --no-default-features
 
-      - name: A build without the vault has no oxnative dependency
-        run: "! cargo tree -e normal -p identity-hub-http --no-default-features | grep -q oxnative"
+      # Not "no oxnative": contreforts-config keeps the settings in it.
+      - name: A build without the vault does not have it
+        run: "! cargo tree -e normal -p identity-hub-http --no-default-features | grep -q identity-hub-vault-oxnative"
 
   dcp-tck:
     name: DCP TCK conformance (Credential Service scope)
@@ -74,7 +75,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # vendor/contreforts-core is a workspace member; without it cargo
+          # The vendored crates are workspace members; without them cargo
           # cannot even load the workspace manifest.
           submodules: true
 
@@ -107,7 +108,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
-          # vendor/contreforts-core is a workspace member; without it cargo
+          # The vendored crates are workspace members; without them cargo
           # cannot even load the workspace manifest.
           submodules: true
 

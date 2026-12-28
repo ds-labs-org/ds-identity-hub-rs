@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
-use identity_hub_core::scope::DEFAULT_SCOPE_PATTERN;
+use anyhow::Context;
+use identity_hub_core::scope::{DEFAULT_SCOPE_PATTERN, ScopeMatcher};
 
 use crate::issuer_config::IssuerConfig;
 
@@ -8,11 +10,11 @@ use crate::issuer_config::IssuerConfig;
 /// both VPP and CIP obligations; a minimal Issuer Service has CIP
 /// obligations only - see `../../ARCHITECTURE.md` and the real
 /// `eclipse-dataspacetck/dcp-tck`'s own SUT matrix.
-/// Default `--admin-bind`: loopback only.
+/// Default `IDENTITY_HUB_ADMIN_BIND`: loopback only.
 pub const DEFAULT_ADMIN_BIND: &str = "127.0.0.1:8182";
-/// Default `--participant-context-id`.
+/// Default `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID`.
 pub const DEFAULT_PARTICIPANT_CONTEXT_ID: &str = "issuer";
-/// Default `--credential-retention-days`.
+/// Default `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`.
 pub const DEFAULT_CREDENTIAL_RETENTION_DAYS: u64 = 7;
 pub const SECS_PER_DAY: u64 = 24 * 3600;
 
@@ -32,9 +34,9 @@ impl Mode {
 }
 
 /// What happens to a DCP Credential Request from a DID the Issuer Service
-/// has no holder record for (`--holder-approval`). See the Issuer Admin API
+/// has no holder record for (`IDENTITY_HUB_HOLDER_APPROVAL`). See the Issuer Admin API
 /// section of `../../README.md`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HolderApproval {
     /// The holder is created `approved` and the credential is delivered
     /// immediately - the behaviour the DCP TCK expects, hence the default.
@@ -46,7 +48,7 @@ pub enum HolderApproval {
 }
 
 /// Where to find the dataspace's trusted issuers registry
-/// (`--trusted-issuers-registry`; `trusted-issuers-registry` feature).
+/// (`IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY`; `trusted-issuers-registry` feature).
 #[cfg(feature = "trusted-issuers-registry")]
 #[derive(Debug, Clone)]
 pub struct TrustedIssuersRegistry {
@@ -96,12 +98,12 @@ pub struct Config {
     /// issuer.
     ///
     /// **Deny by default**: empty means no issuer is trusted, so a service
-    /// booted with no `--trusted-issuer-did` at all rejects every Storage
+    /// booted with no `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` at all rejects every Storage
     /// API/Credential Offer API write with `401` (2026-09-20 independent
     /// security audit, HIGH - see `crate::auth::check_trusted_issuer`'s doc
     /// comment, `crate::handlers::storage_write`'s doc comment, and
     /// `../../ARCHITECTURE.md`'s "What's simplified or stubbed"). The
-    /// opt-in is `--trusted-issuer-did` (repeatable) /
+    /// opt-in is `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` /
     /// [`Config::with_trusted_issuer_dids`] / the real
     /// `eclipse-dataspacetck/dcp-tck`'s own `dataspacetck.did.issuer`
     /// SUT-configuration property. A small explicit list is sufficient for
@@ -154,49 +156,248 @@ pub struct Config {
     /// own configuration (its own `did_host`, `127.0.0.1`, and
     /// `host.docker.internal`) - see that constructor's own doc comment.
     /// Empty by default: this bootstrap's own configuration is normally
-    /// sufficient on its own. Wired to the repeatable `--allow-resolve-host`
-    /// CLI flag.
+    /// sufficient on its own. Wired to the setting
+    /// `IDENTITY_HUB_ALLOW_RESOLVE_HOSTS`.
     pub allowed_outbound_hosts: Vec<String>,
     /// OAuth `client_id` the OID4VCI Wallet authenticates as at an issuer's
     /// token endpoint, with an RFC 7523 `private_key_jwt` assertion signed
     /// by this service's own DID key (`kid` = its DID URL). `None` (the
     /// default) keeps the Pre-Authorized Code flow anonymous. Wired to
-    /// `--oid4vci-client-id`.
+    /// `IDENTITY_HUB_OID4VCI_CLIENT_ID`.
     #[cfg(feature = "oid4vci")]
     pub oid4vci_client_id: Option<String>,
     /// Mounts the Wallet's unauthenticated Credential Offer Endpoint,
     /// `GET /oid4vci/wallet/credential_offer` (see `crate::oid4vci`). Off by
-    /// default. Wired to `--oid4vci-offer-endpoint`.
+    /// default. Wired to `IDENTITY_HUB_OID4VCI_OFFER_ENDPOINT`.
     #[cfg(feature = "oid4vci")]
     pub oid4vci_offer_endpoint: bool,
     /// Transaction Code that endpoint answers an offer's `tx_code` with,
     /// since nobody is there to type one in. Meant for conformance testing,
     /// where the test issuer's code is known in advance. Wired to
-    /// `--oid4vci-offer-tx-code`.
+    /// `IDENTITY_HUB_OID4VCI_OFFER_TX_CODE`.
     #[cfg(feature = "oid4vci")]
     pub oid4vci_offer_tx_code: Option<String>,
     /// Extra PEM trust anchors for this process's outbound TLS (e.g. a test
     /// issuer's private CA), on top of the built-in web roots. Wired to the
-    /// repeatable `--extra-root-cert <path>`.
+    /// setting `IDENTITY_HUB_EXTRA_ROOT_CERTS`.
     pub extra_root_certs: Vec<Vec<u8>>,
-    /// Where the Issuer Admin API listens (`--admin-bind`). Loopback by
+    /// Where the Issuer Admin API listens (`IDENTITY_HUB_ADMIN_BIND`). Loopback by
     /// default: it is an operator surface, never meant to share the public
     /// DCP listener's exposure.
     pub admin_bind: SocketAddr,
     /// Bearer token every Issuer Admin API request must carry
-    /// (`--admin-token` / `IDENTITY_HUB_ADMIN_TOKEN`). `None` means no admin
+    /// (`IDENTITY_HUB_ADMIN_TOKEN`). `None` means no admin
     /// listener at all - deny by default.
     pub admin_token: Option<String>,
     /// The one participant context this single-tenant hub answers to on the
-    /// admin API's `{pc}` path segment (`--participant-context-id`).
+    /// admin API's `{pc}` path segment (`IDENTITY_HUB_PARTICIPANT_CONTEXT_ID`).
     pub participant_context_id: String,
-    /// `--holder-approval`: see [`HolderApproval`].
+    /// `IDENTITY_HUB_HOLDER_APPROVAL`: see [`HolderApproval`].
     pub holder_approval: HolderApproval,
-    /// The credentials the Issuer Service issues (`--issuer-config`).
+    /// The credentials the Issuer Service issues (`IDENTITY_HUB_ISSUER_CONFIG`).
     pub issuer: IssuerConfig,
     /// How long after a credential expires it, or its record, is deleted
-    /// (`--credential-retention-days`).
+    /// (`IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`).
     pub credential_retention_secs: u64,
+}
+
+/// What the hub starts with: the settings, checked.
+#[derive(Debug)]
+pub struct Startup {
+    pub config: Config,
+    pub vault: Option<VaultFiles>,
+}
+
+/// Where the identity keys, the issuer's state and the credentials received are
+/// kept across restarts.
+#[derive(Debug, PartialEq, Eq)]
+pub struct VaultFiles {
+    /// Directory of the encrypted vault, created on first use. One running hub
+    /// per vault.
+    pub path: PathBuf,
+    /// The 32 random bytes that encrypt it. Losing them loses the identities.
+    pub key_file: PathBuf,
+}
+
+/// The values of a comma-separated list, which has at least one: no list often
+/// means no restriction.
+pub(crate) fn list(value: &str) -> anyhow::Result<Vec<String>> {
+    let values = value.split(',').map(str::trim).filter(|v| !v.is_empty());
+    let values: Vec<_> = values.map(String::from).collect();
+    anyhow::ensure!(!values.is_empty(), "'{value}' lists nothing");
+    Ok(values)
+}
+
+impl Startup {
+    /// From the settings, by the names in `settings.rs`. Refuses whatever the
+    /// hub could not start with.
+    pub(crate) fn from_lookup(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let get = |name: &str| get(&format!("IDENTITY_HUB_{name}"));
+        fn parse<T: std::str::FromStr>(
+            name: &str,
+            value: Option<String>,
+            default: T,
+        ) -> anyhow::Result<T>
+        where
+            T::Err: std::fmt::Display,
+        {
+            value.map_or(Ok(default), |v| {
+                v.parse()
+                    .map_err(|e| anyhow::anyhow!("IDENTITY_HUB_{name} '{v}': {e}"))
+            })
+        }
+        let list = |name: &str| {
+            let values = get(name).map_or(Ok(Vec::new()), |v| list(&v));
+            values.with_context(|| format!("IDENTITY_HUB_{name}"))
+        };
+
+        let mode = match get("MODE").as_deref() {
+            Some("credential-service") => Mode::CredentialService,
+            Some("issuer-service") => Mode::IssuerService,
+            _ => anyhow::bail!("IDENTITY_HUB_MODE must be credential-service or issuer-service"),
+        };
+        // No default: whoever holds it can mint STS tokens that read this
+        // service's stored credentials, and create OID4VCI offers (2026-10-16
+        // audit, C1: it used to default to the DCP TCK's public `tck-secret`).
+        let sts_client_secret = get("STS_CLIENT_SECRET").context(
+            "IDENTITY_HUB_STS_CLIENT_SECRET must be set: it has no default, as it protects the credentials",
+        )?;
+        let bind_addr = parse("BIND", get("BIND"), SocketAddr::from(([0, 0, 0, 0], 8080)))?;
+        let scope_pattern =
+            get("SCOPE_PATTERN").unwrap_or_else(|| DEFAULT_SCOPE_PATTERN.to_string());
+        ScopeMatcher::new(&scope_pattern).context("IDENTITY_HUB_SCOPE_PATTERN")?;
+        let holder_approval = match get("HOLDER_APPROVAL").as_deref() {
+            None | Some("auto") => HolderApproval::Auto,
+            Some("manual") => HolderApproval::Manual,
+            _ => anyhow::bail!("IDENTITY_HUB_HOLDER_APPROVAL must be auto or manual"),
+        };
+        let retention_days = parse(
+            "CREDENTIAL_RETENTION_DAYS",
+            get("CREDENTIAL_RETENTION_DAYS"),
+            DEFAULT_CREDENTIAL_RETENTION_DAYS,
+        )?;
+        // A verifier may have a late clock, or a list cached for a day.
+        anyhow::ensure!(
+            retention_days >= 1,
+            "IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS must be at least 1"
+        );
+        let issuer = match get("ISSUER_CONFIG") {
+            Some(json) => IssuerConfig::parse(&json)
+                .map_err(|e| anyhow::anyhow!("IDENTITY_HUB_ISSUER_CONFIG: {e}"))?,
+            None => IssuerConfig::default(),
+        };
+        let extra_root_certs: Vec<_> = get("EXTRA_ROOT_CERTS")
+            .map(String::into_bytes)
+            .into_iter()
+            .collect();
+        for pem in &extra_root_certs {
+            check_root_certs(pem).context("IDENTITY_HUB_EXTRA_ROOT_CERTS")?;
+        }
+        #[cfg(feature = "trusted-issuers-registry")]
+        let trusted_issuers_registry = match (
+            get("TRUSTED_ISSUERS_REGISTRY"),
+            get("TRUSTED_ISSUERS_REGISTRY_DID"),
+        ) {
+            (None, None) => None,
+            (Some(base_url), did) => {
+                let did = did.unwrap_or_else(|| registry_did_from_url(&base_url));
+                Some(TrustedIssuersRegistry { base_url, did })
+            }
+            (None, Some(_)) => anyhow::bail!(
+                "IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY_DID needs IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY"
+            ),
+        };
+        // One alone must not start a hub with throwaway keys.
+        let vault = match (get("VAULT_PATH"), get("VAULT_KEY_FILE")) {
+            (None, None) => None,
+            (Some(path), Some(key_file)) => Some(VaultFiles {
+                path: path.into(),
+                key_file: key_file.into(),
+            }),
+            _ => anyhow::bail!(
+                "IDENTITY_HUB_VAULT_PATH and IDENTITY_HUB_VAULT_KEY_FILE must be set together"
+            ),
+        };
+        if let Some(VaultFiles { path, key_file }) = &vault {
+            // Else a hub started elsewhere would have a new vault, so new keys.
+            anyhow::ensure!(
+                path.is_absolute() && key_file.is_absolute(),
+                "IDENTITY_HUB_VAULT_PATH and IDENTITY_HUB_VAULT_KEY_FILE must be absolute paths"
+            );
+        }
+        let config = Config {
+            mode,
+            bind_addr,
+            did_host: get("DID_HOST").unwrap_or_else(|| format!("localhost:{}", bind_addr.port())),
+            sts_client_id: get("STS_CLIENT_ID").unwrap_or_else(|| "tck-client".to_string()),
+            sts_client_secret,
+            scope_pattern,
+            insecure_http: parse("INSECURE_HTTP", get("INSECURE_HTTP"), true)?,
+            trusted_issuer_dids: list("TRUSTED_ISSUER_DIDS")?,
+            #[cfg(feature = "trusted-issuers-registry")]
+            trusted_issuers_registry,
+            known_holder_pids: list("KNOWN_HOLDER_PIDS")?,
+            allowed_outbound_hosts: list("ALLOW_RESOLVE_HOSTS")?,
+            #[cfg(feature = "oid4vci")]
+            oid4vci_client_id: get("OID4VCI_CLIENT_ID"),
+            #[cfg(feature = "oid4vci")]
+            oid4vci_offer_endpoint: parse(
+                "OID4VCI_OFFER_ENDPOINT",
+                get("OID4VCI_OFFER_ENDPOINT"),
+                false,
+            )?,
+            #[cfg(feature = "oid4vci")]
+            oid4vci_offer_tx_code: get("OID4VCI_OFFER_TX_CODE"),
+            extra_root_certs,
+            admin_bind: parse(
+                "ADMIN_BIND",
+                get("ADMIN_BIND"),
+                DEFAULT_ADMIN_BIND.parse().expect("a valid default"),
+            )?,
+            admin_token: get("ADMIN_TOKEN"),
+            participant_context_id: get("PARTICIPANT_CONTEXT_ID")
+                .unwrap_or_else(|| DEFAULT_PARTICIPANT_CONTEXT_ID.to_string()),
+            holder_approval,
+            issuer,
+            credential_retention_secs: retention_days.saturating_mul(SECS_PER_DAY),
+        };
+        Ok(Self { config, vault })
+    }
+}
+
+fn check_root_certs(pem: &[u8]) -> anyhow::Result<()> {
+    // It would be kept in clear.
+    anyhow::ensure!(
+        !String::from_utf8_lossy(pem).contains("PRIVATE KEY"),
+        "it has a private key"
+    );
+    add_root_certs(reqwest::Client::builder(), pem)?.build()?;
+    Ok(())
+}
+
+/// Makes `client` trust the certificates of `pem` too.
+pub(crate) fn add_root_certs(
+    client: reqwest::ClientBuilder,
+    pem: &[u8],
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    let certificates = reqwest::Certificate::from_pem_bundle(pem)?;
+    anyhow::ensure!(!certificates.is_empty(), "no PEM certificate");
+    let certificates = certificates.into_iter();
+    Ok(certificates.fold(client, |client, c| client.add_root_certificate(c)))
+}
+
+/// The `did:web` a registry base URL's host and port resolve to:
+/// `https://registry.example:8443/` is `did:web:registry.example%3A8443`.
+#[cfg(feature = "trusted-issuers-registry")]
+fn registry_did_from_url(base_url: &str) -> String {
+    let authority = base_url
+        .split_once("://")
+        .map_or(base_url, |(_, rest)| rest)
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    format!("did:web:{}", authority.replacen(':', "%3A", 1))
 }
 
 impl Config {

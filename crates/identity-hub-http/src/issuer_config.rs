@@ -1,5 +1,5 @@
-//! Which credentials this issuer issues, and what they say: the file
-//! `--issuer-config` names, or `default-issuer-config.json` without one.
+//! Which credentials this issuer issues, and what they say: the content of the file
+//! `IDENTITY_HUB_ISSUER_CONFIG` names, or `default-issuer-config.json` without one.
 //!
 //! The model is Eclipse EDC IdentityHub's. An *attestation* is a source of
 //! data about a holder. A *credential definition* names the attestations it

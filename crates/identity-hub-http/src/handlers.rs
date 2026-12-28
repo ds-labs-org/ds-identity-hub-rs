@@ -449,7 +449,7 @@ fn sign_typed(
 /// self-signed token from an unrelated but otherwise-legitimate DID is
 /// still not this service's issuer, and (2026-09-20 fix, HIGH) an *empty*
 /// `trusted_issuer_dids` now denies every caller rather than none, so a
-/// deployment must opt a real issuer in with `--trusted-issuer-did` before
+/// deployment must opt a real issuer in with `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` before
 /// this endpoint accepts anything. The nested `token` claim's own
 /// signature/binding is not checked here - see the same section for
 /// exactly what remains and why.
@@ -626,12 +626,12 @@ async fn credential_offer(
 /// - every `credentials[].id` must name a definition in the catalog (`400`);
 /// - the caller's DID is looked up in the holder registry: a `rejected`
 ///   holder is refused `403` with no process created; an unknown DID gets a
-///   holder record, `approved` or `pending` per `--holder-approval`, or
+///   holder record, `approved` or `pending` per `IDENTITY_HUB_HOLDER_APPROVAL`, or
 ///   `503` if the registry is full;
 /// - the issuance process starts `APPROVED` (delivery spawned now) for an
 ///   approved holder, `SUBMITTED` (waits for the operator) otherwise.
 ///
-/// With the default `--holder-approval auto` every first-time caller is
+/// With the default `IDENTITY_HUB_HOLDER_APPROVAL=auto` every first-time caller is
 /// approved on the spot, which is exactly the pre-catalog behaviour the DCP
 /// TCK was run against.
 async fn credential_request(
