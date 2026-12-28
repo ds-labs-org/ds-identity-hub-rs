@@ -1196,7 +1196,8 @@ writes. The README, "Settings", says how to use it. Decisions:
   runs, for its next start.
 - **oxnative always.** `contreforts-config` stores in it, through the Oxigraph fork
   of the workspace's `Cargo.toml`, so a build without the `vault-oxnative` feature
-  has it as well. The vault uses a newer revision, so the default build has two.
+  has it as well. The vault's, the fork's and `contreforts-config`'s revisions
+  must be the same, or the program has several copies of it.
 
 ## Persistent identity keys
 
@@ -1213,16 +1214,21 @@ Decisions:
 
 - **Fail closed.** A missing or wrong vault key, an unreadable record or a
   vault opened by another process stops the hub. It never falls back to a
-  new key, which would silently change a published identity. **One exception,
-  not fixed yet**: damage to the engine's journal, which holds all of a small
-  vault, can make it look new
-  ([oxnative#33](https://github.com/ds-labs-org/oxnative/issues/33)), or miss
-  records. If a hub's key changes unexpectedly, stop it and restore a backup.
+  new key, which would silently change a published identity. A vault that lost
+  its beginning to a damaged journal is refused too, since 2026-12-26: restore
+  a backup. **One exception, not fixed yet**: damage nearer the end of the
+  engine's journal, which holds all of a small vault, can lose what follows it
+  without an error
+  ([oxnative#33](https://github.com/ds-labs-org/oxnative/issues/33)): records,
+  or the key of a DID.
 - **Durable before use.** A new key is synced to disk before it signs
   anything or appears in a DID document.
 - **oxnative directly, not the Oxigraph fork.** A key store is key-value.
   The fork's vaulted graphs are not wired into its public API yet, and this
   crate doesn't wait for them.
+- **A new vault can't be opened by hubs before 2026-12-27**: its values are bound
+  to a random id of the store, so none can be moved from another vault. Older
+  vaults keep opening, unbound. The same goes for the store of the settings.
 - **The vault key comes from a file** of 32 bytes, refused if "others" have
   any access to it. Group access is allowed.
 - **The key is in this process's memory** while it runs. Signing outside the

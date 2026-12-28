@@ -119,11 +119,8 @@ impl Settings {
             .iter()
             .map(|(name, v)| (field(name), Some(v.clone()).filter(|v| !v.is_empty())))
             .collect();
-        // The validator logs the values it checks, secrets too.
-        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
-            self.with_graph(|graph| {
-                graph.set_declared_connector(Scope::Installation, KIND, None, &patch, &[], &[])
-            })
+        self.with_graph(|graph| {
+            graph.set_declared_connector(Scope::Installation, KIND, None, &patch, &[], &[])
         })
     }
 }

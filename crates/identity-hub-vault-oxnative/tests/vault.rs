@@ -331,6 +331,7 @@ fn raw(fixture: &Fixture) -> (Db, ColumnFamily) {
         VaultOptions {
             key: VaultKey::new([7; 32]),
             vault_column_families: vec![KEYS_CF],
+            authenticated_column_families: Vec::new(),
         },
     )
     .unwrap();
@@ -409,6 +410,27 @@ fn a_record_altered_on_disk_is_refused() {
     assert_eq!(altered, 1);
     let error = records_error(&fixture);
     assert!(error.contains("Credentials: "), "{error}");
+}
+
+/// All of a small vault is in the engine's journal, which is cut at the first
+/// damaged entry. An empty vault would give the hub another identity.
+#[test]
+fn a_vault_whose_journal_is_damaged_is_not_taken_for_a_new_one() {
+    let fixture = Fixture::new();
+    drop(fixture.open().load_or_create(DID).unwrap());
+    let mut damaged = 0;
+    for path in files(&fixture.vault().join("fjall")) {
+        if path.extension().is_some_and(|e| e == "jnl") {
+            let mut bytes = fs::read(&path).unwrap();
+            bytes[..64].fill(0xff);
+            fs::write(&path, bytes).unwrap();
+            damaged += 1;
+        }
+    }
+    assert_eq!(damaged, 1);
+    for _ in 0..2 {
+        fixture.open_error();
+    }
 }
 
 /// Unlike an altered file, this has valid checksums: only decrypting tells.
