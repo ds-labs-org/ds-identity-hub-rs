@@ -144,7 +144,7 @@ refuses the old settings store and the old vault. Convert each once, with the hu
 stopped. The key files stay the same, and the old directories are only read:
 
 ```sh
-cargo install --locked --git https://github.com/contreforts-ai/contreforts-oxdb contreforts-oxdb-convert
+cargo install --locked --git https://github.com/contreforts-ai/contreforts-oxdb --rev 45c207fa83b9ad16c0ab72b788f9bbf0265cb90c contreforts-oxdb-convert
 contreforts-oxdb-convert config <settings store> <new settings store> --key <its key file>
 contreforts-oxdb-convert hub-vault <vault> <new vault> --key <its key file>
 ```
