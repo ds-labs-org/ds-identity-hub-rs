@@ -100,6 +100,26 @@ jobs:
       - name: Run the DCP TCK conformance test
         run: cargo test -p identity-hub-http --test dcp_tck -- --ignored --nocapture
 
+  edc-issuance:
+    name: Credential issuance with Eclipse EDC
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # The vendored crates are workspace members; without them cargo
+          # cannot even load the workspace manifest.
+          submodules: true
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Pulls EDC's official IdentityHub and IssuerService images, in the
+      # version that crates/identity-hub-http/tests/edc.rs names.
+      - name: Issue credentials to EDC, and receive its own
+        run: cargo test -p identity-hub-http --test edc -- --ignored --nocapture
+
   oid4vci-conformance:
     name: OID4VCI wallet conformance (OpenID Foundation suite)
     runs-on: ubuntu-latest
