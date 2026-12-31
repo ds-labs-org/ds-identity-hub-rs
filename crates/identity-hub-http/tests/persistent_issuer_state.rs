@@ -169,11 +169,26 @@ impl Hub {
 
     /// Issues a credential to `holder` and returns its record.
     async fn issue(&self, holder: &Holder) -> Value {
-        let process = self.request(holder, MEMBERSHIP).await.unwrap();
+        self.issue_as(holder, MEMBERSHIP).await
+    }
+
+    /// Issues what `definition` says to `holder` and returns its record.
+    async fn issue_as(&self, holder: &Holder, definition: &str) -> Value {
+        let process = self.request(holder, definition).await.unwrap();
         self.wait_for(&process, "DELIVERED").await;
         let credentials = self.query("credentials").await;
         let of_process = |c: &&Value| c["issuanceProcessId"] == json!(process);
         credentials.iter().find(of_process).unwrap().clone()
+    }
+
+    /// The ids of the credentials that `key_id` signed, as an operator finds them.
+    async fn signed_by(&self, key_id: &str) -> Vec<Value> {
+        let criterion = json!({"operandLeft": "keyId", "operator": "=", "operandRight": key_id});
+        let query = json!({"filterExpression": [criterion]});
+        let (status, found) = self.admin(Method::POST, "/credentials/query", query).await;
+        assert_eq!(status, StatusCode::OK, "{found}");
+        let found = found.as_array().unwrap().iter();
+        found.map(|credential| credential["id"].clone()).collect()
     }
 
     /// Rejects the only holder.
@@ -827,21 +842,60 @@ async fn a_planned_key_change_keeps_what_was_issued_valid() {
         assert_eq!(replaced.signed_until, expires);
     }
 
-    // A credential of the new key doesn't keep the old one.
+    // A credential of the new key doesn't keep the old one, however long it is valid.
     let hub = boot(dir.path(), HolderApproval::Auto);
-    hub.issue(&holder).await;
+    let definition = json!({
+        "id": "long", "credentialType": "LongCredential", "validity": 1_000_000,
+        "attestations": ["membership"],
+        "mappings": [{"input": "status", "output": "credentialSubject.status"}],
+    });
+    let (status, body) = hub
+        .admin(Method::POST, "/credentialdefinitions", definition)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let long = hub.issue_as(&holder, "long").await;
+    assert!(long["expiresAt"].as_u64() > credential["expiresAt"].as_u64());
     drop(hub);
     let hub = boot(dir.path(), HolderApproval::Auto);
-    let issued = hub.state.issued.lock().unwrap();
-    let newest = issued.all().map(|c| c.expires_at).max().unwrap();
-    assert!(hub.state.identity.replaced[0].signed_until <= newest);
-    let by_key = |id: &str| {
-        issued
-            .all()
-            .filter(|c| c.key_id.as_deref() == Some(id))
-            .count()
-    };
-    assert_eq!((by_key(&first), by_key(&changed)), (1, 1));
+    let signed_until = hub.state.identity.replaced[0].signed_until;
+    assert_eq!(Some(signed_until), credential["expiresAt"].as_u64());
+    assert_eq!(hub.signed_by(&first).await, [credential["id"].clone()]);
+    assert_eq!(hub.signed_by(&changed).await, [long["id"].clone()]);
+}
+
+/// The records of an earlier version don't say which key signed: it had one only.
+#[tokio::test]
+async fn a_credential_of_an_earlier_version_is_the_first_keys() {
+    let dir = vault_dir();
+    let holder = Holder::spawn().await;
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    let did = hub.state.identity.own_did().to_string();
+    let first = hub.state.identity.own_key_id().to_string();
+    let credential = hub.issue(&holder).await;
+    drop(hub);
+    {
+        let vault = open_vault(dir.path());
+        let records = vault.records(&did).unwrap();
+        let (id, record) = records.load(Table::Credentials).unwrap().remove(0);
+        let mut record: Value = serde_json::from_slice(&record).unwrap();
+        assert_eq!(
+            record.as_object_mut().unwrap().remove("keyId"),
+            Some(json!(first))
+        );
+        let earlier = Change::Put {
+            table: Table::Credentials,
+            id,
+            record: record.to_string().into_bytes(),
+        };
+        records.commit(&[earlier]).unwrap();
+        vault.change_key(&did, KeyChange::Planned).unwrap();
+    }
+
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    let signed_until = hub.state.identity.replaced[0].signed_until;
+    assert_eq!(Some(signed_until), credential["expiresAt"].as_u64());
+    // So that an operator finds what to issue again after a theft.
+    assert_eq!(hub.signed_by(&first).await, [credential["id"].clone()]);
 }
 
 #[tokio::test]

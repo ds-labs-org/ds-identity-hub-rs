@@ -476,13 +476,36 @@ mod purge {
         assert_ne!(after[1].0, before[1].0);
     }
 
-    /// The ids of the keys in the DID document of `matrix`.
+    /// The ids of the keys in the DID document of `matrix`, which may all do the same.
     async fn keys(hub: &Hub) -> Vec<String> {
         let url = format!("http://{}/id/matrix/did.json", hub.bind);
         let document: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
         let keys = document["verificationMethod"].as_array().unwrap().iter();
-        let ids = keys.map(|k| k["id"].as_str().unwrap().to_string());
-        ids.collect()
+        let ids: Vec<_> = keys
+            .map(|k| k["id"].as_str().unwrap().to_string())
+            .collect();
+        for use_of in ["authentication", "assertionMethod", "capabilityInvocation"] {
+            assert_eq!(document[use_of], json!(ids), "{use_of}");
+        }
+        ids
+    }
+
+    /// The id of the key that signs for `matrix`.
+    async fn signer(hub: &Hub) -> String {
+        let secret = format!("matrix-{SECRET}");
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("client_id", "matrix"),
+            ("client_secret", &secret),
+            ("audience", "did:web:x"),
+        ];
+        let url = format!("http://{}/dcp/matrix/sts/token", hub.bind);
+        let http = reqwest::Client::new();
+        let answer = http.post(url).form(&form).send().await.unwrap();
+        let answer: Value = answer.json().await.unwrap();
+        let token = answer["access_token"].as_str().expect("a token");
+        let (_, header, _) = dcp_core::decode_jws_unverified(token).unwrap();
+        header["kid"].as_str().unwrap().to_string()
     }
 
     /// `identity change-key`, both ways to ask.
@@ -514,10 +537,13 @@ mod purge {
             (status, &answer),
             (StatusCode::OK, &json!({"keyId": second}))
         );
-        // As with the settings, for the next start.
-        assert_eq!(keys(&hub).await, std::slice::from_ref(&first));
+        // It signs from the next start, but whoever reads the document until then knows it already: EDC keeps
+        // one for 5 minutes, and would refuse what an unknown key signed.
+        assert_eq!(keys(&hub).await, [first.clone(), second.clone()]);
+        assert_eq!(signer(&hub).await, first);
         hub.start("/id/matrix").await;
         assert_eq!(keys(&hub).await, [second.clone(), first]);
+        assert_eq!(signer(&hub).await, second);
 
         // The vault is the hub's while it runs.
         let args = ["identity", "change-key", &matrix, "--compromised"];
@@ -531,7 +557,16 @@ mod purge {
         let said = hub.run(&args, &[]);
         assert!(said.contains(&third), "{said}");
         hub.start("/id/matrix").await;
-        assert_eq!(keys(&hub).await, [third]);
+        assert_eq!(keys(&hub).await, std::slice::from_ref(&third));
+
+        // Changed twice before the start, only the last one will sign.
+        for compromised in [false, true] {
+            let body = json!({"did": matrix, "compromised": compromised});
+            let (status, answer) = hub.ask(Method::POST, path, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let next = answer["keyId"].as_str().unwrap().to_string();
+            assert_eq!(keys(&hub).await, [third.clone(), next]);
+        }
 
         hub.stop();
         let output = hub

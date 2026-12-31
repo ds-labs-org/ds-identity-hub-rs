@@ -18,7 +18,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use dcp_core::{DcpKeyPair, now_secs, sign_jws};
 use identity_hub_core::identity::ServiceIdentity;
-use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError, key_id};
 use identity_hub_core::messages::CredentialContainer;
 use identity_hub_core::records::{Change, NoRecords, RecordStore, StoreError, Table, Vault};
 use identity_hub_core::store::StoredCredentialBatch;
@@ -26,6 +26,8 @@ use identity_hub_http::{AppState, Config, Mode, build_with_vault, start_tasks};
 use identity_hub_vault_oxdb::OxdbVault;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
+#[cfg(feature = "oid4vci")]
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 const SCOPE: &str = "org.eclipse.dspace.dcp.vc.type:MembershipCredential";
@@ -67,6 +69,7 @@ impl Host {
         Self { address, document }
     }
 
+    /// `trusted` are the DIDs of the issuers, separated by spaces.
     fn boot(&self, dir: &Path, trusted: &str) -> Wallet {
         let vault = OxdbVault::open(&dir.join("vault"), &dir.join("key")).unwrap();
         self.boot_on(&vault, trusted)
@@ -75,7 +78,7 @@ impl Host {
     fn boot_on(&self, vault: &dyn Vault, trusted: &str) -> Wallet {
         let host = self.address.to_string();
         let config = Config::for_test(Mode::CredentialService, self.address, host)
-            .with_trusted_issuer_dids(vec![trusted.to_string()]);
+            .with_trusted_issuer_dids(trusted.split(' ').map(String::from).collect());
         let (state, router) = build_with_vault(config, vault).unwrap();
         *self.document.lock().unwrap() = json!(state.identity.did_document(&[]));
         Wallet { state, router }
@@ -108,27 +111,40 @@ impl Wallet {
 
     /// `issuer` delivers a credential, whose id is `id`.
     async fn receive(&self, issuer: &ServiceIdentity, id: &str) -> StatusCode {
+        self.receive_all(issuer, &[(issuer, id)]).await
+    }
+
+    /// `sender` delivers credentials, each with its issuer and its id.
+    async fn receive_all(
+        &self,
+        sender: &ServiceIdentity,
+        credentials: &[(&ServiceIdentity, &str)],
+    ) -> StatusCode {
         let now = now_secs();
-        let sign = |payload: &Value| {
-            let key = issuer.key_pair.signing_key();
-            sign_jws(payload, &key, issuer.own_key_id())
+        let sign = |by: &ServiceIdentity, payload: &Value| {
+            sign_jws(payload, &by.key_pair.signing_key(), by.own_key_id())
         };
-        let mut credential = common::vc2(issuer.own_did(), self.did(), "MembershipCredential");
-        credential["id"] = json!(id);
-        let token = sign(&json!({
-            "iss": issuer.own_did(), "sub": issuer.own_did(), "aud": self.did(),
+        let credentials = credentials.iter().map(|(issuer, id)| {
+            let mut credential = common::vc2(issuer.own_did(), self.did(), "MembershipCredential");
+            credential["id"] = json!(id);
+            json!({
+                "credentialType": "MembershipCredential",
+                "payload": sign(issuer, &credential),
+                "format": "jwt",
+            })
+        });
+        let credentials: Vec<_> = credentials.collect();
+        let claims = json!({
+            "iss": sender.own_did(), "sub": sender.own_did(), "aud": self.did(),
             "iat": now, "nbf": now, "exp": now + 300,
             "jti": uuid::Uuid::new_v4().to_string(),
-        }));
+        });
+        let token = sign(sender, &claims);
         let message = json!({
             "@context": ["https://w3id.org/dspace-dcp/v1.0/dcp.jsonld"],
             "type": "CredentialMessage",
             "issuerPid": "issuer-pid", "holderPid": "holder-pid", "status": "ISSUED",
-            "credentials": [{
-                "credentialType": "MembershipCredential",
-                "payload": sign(&credential),
-                "format": "jwt",
-            }],
+            "credentials": credentials,
         });
         let bearer = Some(format!("Bearer {token}"));
         let (status, _) = self
@@ -216,6 +232,61 @@ async fn credentials_received_over_dcp_are_presented_after_restarts() {
     assert_eq!(wallet.presented().await, ["urn:a", "urn:b"]);
 }
 
+/// After a theft the issuer issues its credentials again. A verifier like EDC refuses a presentation if
+/// it refuses one of its credentials, so the dead ones must not be among them any more.
+#[tokio::test]
+async fn what_a_withdrawn_key_signed_is_forgotten_when_its_issuer_sends_another() {
+    let dir = vault_dir();
+    let (host, at) = (Host::spawn().await, Host::spawn().await);
+    let other = spawn_issuer().await;
+    // The same DID, with another key each time. After a backup, even the id can be the same.
+    let issuer = |number| {
+        let mut issuer = ServiceIdentity::new(&at.address.to_string(), "issuer");
+        issuer.key_pair.own_key_id = key_id(issuer.own_did(), number);
+        issuer
+    };
+    let publish = |keys: &[&ServiceIdentity]| {
+        let mut document = keys[0].did_document(&[]);
+        for key in &keys[1..] {
+            let more = key.did_document(&[]);
+            for list in ["verificationMethod", "assertionMethod"] {
+                let list = (&mut document[list], more[list][0].clone());
+                list.0.as_array_mut().unwrap().push(list.1);
+            }
+        }
+        *at.document.lock().unwrap() = document;
+    };
+    let [first, second, third] = [issuer(1), issuer(2), issuer(2)];
+    let trusted = format!("{} {}", first.own_did(), other.own_did());
+    let wallet = host.boot(dir.path(), &trusted);
+
+    publish(&[&first]);
+    let both = [(&first, "urn:first"), (&other, "urn:other")];
+    assert_eq!(wallet.receive_all(&first, &both).await, StatusCode::OK);
+    assert_eq!(wallet.receive(&first, "urn:first-2").await, StatusCode::OK);
+    // A planned change: what the first key signed is as good as before.
+    publish(&[&second, &first]);
+    assert_eq!(wallet.receive(&second, "urn:second").await, StatusCode::OK);
+    let all = ["urn:first", "urn:first-2", "urn:other", "urn:second"];
+    assert_eq!(wallet.presented().await, all);
+
+    // Withdrawn, as after a theft. Others can't tell.
+    publish(&[&second]);
+    assert_eq!(wallet.receive(&other, "urn:other-2").await, StatusCode::OK);
+    assert_eq!(wallet.presented().await.len(), 5);
+    assert_eq!(wallet.receive(&second, "urn:again").await, StatusCode::OK);
+    let left = ["urn:again", "urn:other", "urn:other-2", "urn:second"];
+    assert_eq!(wallet.presented().await, left);
+    drop(wallet);
+    let wallet = host.boot(dir.path(), &trusted);
+    assert_eq!(wallet.presented().await, left);
+
+    publish(&[&third]);
+    assert_eq!(wallet.receive(&third, "urn:third").await, StatusCode::OK);
+    let left = ["urn:other", "urn:other-2", "urn:third"];
+    assert_eq!(wallet.presented().await, left);
+}
+
 #[tokio::test]
 async fn a_received_credential_is_deleted_long_after_it_expired() {
     let dir = vault_dir();
@@ -268,15 +339,19 @@ async fn a_wallet_deletes_long_expired_credentials_when_it_starts() {
     panic!("it is still there");
 }
 
+/// An Issuer Service at `addr` with a new key, and an offer of it.
 #[cfg(feature = "oid4vci")]
-#[tokio::test]
-async fn a_credential_received_over_oid4vci_is_presented_after_a_restart() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+async fn issuer_with_an_offer(addr: SocketAddr) -> (Arc<AppState>, Value, JoinHandle<()>) {
+    let listener = TcpListener::bind(addr).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let config = Config::for_test(Mode::IssuerService, addr, addr.to_string());
     let (issuer, router) = identity_hub_http::build(config);
-    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let offer: Value = reqwest::Client::new()
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    // Without a connection that would go on with the previous issuer.
+    let http = reqwest::Client::builder().pool_max_idle_per_host(0);
+    let offer: Value = http
+        .build()
+        .unwrap()
         .post(format!("http://{addr}/oid4vci/offers"))
         .basic_auth(
             &issuer.config.sts_client_id,
@@ -289,7 +364,14 @@ async fn a_credential_received_over_oid4vci_is_presented_after_a_restart() {
         .json()
         .await
         .unwrap();
+    (issuer, offer, server)
+}
 
+#[cfg(feature = "oid4vci")]
+#[tokio::test]
+async fn a_credential_received_over_oid4vci_is_presented_after_a_restart() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let (issuer, offer, _server) = issuer_with_an_offer(any).await;
     let dir = vault_dir();
     let host = Host::spawn().await;
     let wallet = host.boot(dir.path(), issuer.identity.own_did());
@@ -301,6 +383,31 @@ async fn a_credential_received_over_oid4vci_is_presented_after_a_restart() {
 
     let wallet = host.boot(dir.path(), issuer.identity.own_did());
     assert_eq!(wallet.presented().await, before);
+}
+
+/// As [`what_a_withdrawn_key_signed_is_forgotten_when_its_issuer_sends_another`].
+#[cfg(feature = "oid4vci")]
+#[tokio::test]
+async fn a_new_credential_over_oid4vci_replaces_those_of_a_withdrawn_key_too() {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let (issuer, offer, server) = issuer_with_an_offer(any).await;
+    let (dir, host) = (vault_dir(), Host::spawn().await);
+    let addr = issuer.config.bind_addr;
+    let did = issuer.identity.own_did().to_string();
+    let wallet = host.boot(dir.path(), &did);
+    assert_eq!(redeem(&wallet, &offer).await.0, StatusCode::OK);
+    let before = wallet.presented().await;
+    drop(wallet);
+    server.abort();
+    let _ = server.await;
+
+    let (_issuer, offer, _server) = issuer_with_an_offer(addr).await;
+    let wallet = host.boot(dir.path(), &did);
+    let (status, redeemed) = redeem(&wallet, &offer).await;
+    assert_eq!(status, StatusCode::OK, "{redeemed}");
+    let after = wallet.presented().await;
+    assert_eq!((before.len(), after.len()), (1, 1));
+    assert_ne!(after, before);
 }
 
 #[cfg(feature = "oid4vci")]

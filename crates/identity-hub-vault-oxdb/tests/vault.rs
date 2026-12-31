@@ -641,3 +641,55 @@ fn a_change_makes_no_identity_and_keeps_the_records() {
     assert!(vault.forget(DID).unwrap());
     assert!(vault.retired(DID, 1).unwrap().is_empty());
 }
+
+/// The first key is 32 bytes, all that an earlier version knows: it would publish any other under the
+/// name of the first. It refuses to start with "unknown record format" instead.
+#[test]
+fn an_earlier_version_refuses_a_key_that_is_not_the_first() {
+    let fixture = Fixture::new();
+    let read = || {
+        let node = |iri: &str| NamedNode::new(iri).unwrap();
+        let store = raw(&fixture);
+        let (did, key) = (node(DID), node("urn:identity-hub:key:p256"));
+        let graph = (&did).into();
+        let mut quads =
+            store.quads_for_pattern(Some((&did).into()), Some((&key).into()), None, Some(graph));
+        let Term::Literal(key) = quads.next().unwrap().unwrap().object else {
+            panic!("not a literal")
+        };
+        assert!(quads.next().is_none());
+        STANDARD.decode(key.value()).unwrap()
+    };
+    let first = fixture.open().load_or_create(DID).unwrap();
+    assert_eq!(read(), first.signing_key_bytes);
+    fixture.open().change_key(DID, KeyChange::Planned).unwrap();
+    assert_ne!(read().len(), 32);
+}
+
+/// The change is there, but the files can't be written again without what it replaced: with a disk that is
+/// almost full, there is room in the log only.
+#[cfg(unix)]
+#[test]
+fn what_is_done_is_not_said_to_have_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    let first = vault.load_or_create(DID).unwrap();
+    vault.load_or_create(OTHER).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(fixture.vault(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let changed = vault.change_key(DID, KeyChange::Compromised);
+    let forgotten = vault.forget(OTHER);
+    mode(0o700);
+    assert_eq!(changed, Ok(Some(format!("{DID}#dsp-key-2"))));
+    assert_eq!(forgotten, Ok(true));
+    drop(vault);
+
+    let vault = fixture.open();
+    let second = vault.load_or_create(DID).unwrap();
+    assert_eq!(second.own_key_id, format!("{DID}#dsp-key-2"));
+    assert_ne!(second.signing_key_bytes, first.signing_key_bytes);
+    assert_eq!(vault.forget(OTHER), Ok(false));
+}
