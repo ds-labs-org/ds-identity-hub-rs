@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/identity-hub-core",
     "crates/identity-hub-http",
+    "crates/identity-hub-identities",
     "crates/identity-hub-graph",
     "crates/identity-hub-contreforts",
     "crates/identity-hub-vault-oxdb",

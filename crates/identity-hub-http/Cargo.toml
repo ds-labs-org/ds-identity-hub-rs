@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 identity-hub-core = { path = "../identity-hub-core", default-features = false }
+identity-hub-identities = { path = "../identity-hub-identities", optional = true }
 identity-hub-graph = { path = "../identity-hub-graph" }
 identity-hub-contreforts = { path = "../identity-hub-contreforts" }
 contreforts-core = { path = "../../vendor/contreforts-core" }
@@ -58,6 +59,10 @@ trusted-issuers-registry = ["dep:trusted-issuers-core"]
 # On by default; without it the hub refuses those settings, and all of that is lost
 # at each restart. The settings are in a contreforts-oxdb store of their own either way.
 vault-oxdb = ["dep:identity-hub-vault-oxdb"]
+# Several identities in one process, an issuer and holders, each at paths of its own that
+# contreforts-config keeps (`identity-hub identity set`). Off by default: without it the hub has
+# one identity, at the paths it always had.
+multi-did = ["dep:identity-hub-identities"]
 
 [dev-dependencies]
 # Runs the real `eclipsedataspacetck/dcp-tck-runtime` container in

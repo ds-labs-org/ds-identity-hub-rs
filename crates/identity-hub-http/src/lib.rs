@@ -4,6 +4,8 @@
 
 mod admin;
 pub mod auth;
+pub mod cli;
+mod commands;
 pub mod config;
 mod handlers;
 pub mod issuer;
@@ -42,6 +44,22 @@ pub fn build_with_vault(
     Ok(with_router(AppState::with_vault(config, vault)?))
 }
 
+/// [`build_with_vault`] for services that share a listener: one router for all. Each needs its own
+/// `Config::did_path` and `Config::endpoint_path`.
+pub fn build_together(
+    services: Vec<Config>,
+    vault: &dyn Vault,
+) -> Result<(Vec<Arc<AppState>>, Router), VaultError> {
+    let mut states = Vec::new();
+    let mut routers = Router::new();
+    for config in services {
+        let (state, router) = build_with_vault(config, vault)?;
+        states.push(state);
+        routers = routers.merge(router);
+    }
+    Ok((states, routers))
+}
+
 fn with_router(state: AppState) -> (Arc<AppState>, Router) {
     let state = Arc::new(state);
     let router = handlers::router(state.clone());
@@ -76,12 +94,27 @@ pub fn start_tasks(state: &Arc<AppState>) {
 /// unless this is an Issuer Service *and* a non-empty admin token is
 /// configured: deny by default.
 pub fn build_admin(state: &Arc<AppState>) -> Option<Router> {
-    let has_token = state
-        .config
-        .admin_token
-        .as_deref()
-        .is_some_and(|t| !t.is_empty());
-    (state.mode() == Mode::IssuerService && has_token).then(|| admin::router(state.clone()))
+    let token = admin_token(&state.config)?;
+    (state.mode() == Mode::IssuerService)
+        .then(|| admin::router(admin::issuer_routes(state.clone()), token))
+}
+
+fn admin_token(config: &Config) -> Option<&str> {
+    config.admin_token.as_deref().filter(|t| !t.is_empty())
+}
+
+/// The admin API of a whole hub, which has `states`: its `commands` and, if one of them is an Issuer
+/// Service, what [`build_admin`] has. `None` without an admin token.
+fn build_hub_admin(states: &[Arc<AppState>], commands: commands::Commands) -> Option<Router> {
+    // The same in each.
+    let token = admin_token(&states.first()?.config)?;
+    let issuer = states.iter().find(|s| s.mode() == Mode::IssuerService);
+    let routes = commands::routes(commands);
+    let routes = match issuer {
+        Some(issuer) => routes.merge(admin::issuer_routes(issuer.clone())),
+        None => routes,
+    };
+    Some(admin::router(routes, token))
 }
 
 /// Binds `config.bind_addr` and serves `router` until the process is

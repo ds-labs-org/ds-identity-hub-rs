@@ -1,0 +1,20 @@
+# The identities of a hub that hosts several: `identity-hub identity set`. Its label is its name.
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix contreforts: <https://contreforts.ds-labs.org/ontologies/declaration#> .
+@prefix hub:         <https://ds42.org/ontologies/ds-identity-hub-rs/config#> .
+
+hub:HostedIdentityShape a sh:NodeShape ;
+    sh:targetClass hub:HostedIdentity ;
+    sh:property [ sh:path hub:label ; sh:name "Name" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:pattern "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" ] ;
+    sh:property [ sh:path hub:role ; sh:name "Role" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ;
+                  sh:in ( "credential-service" "issuer-service" ) ] ;
+    sh:property [ sh:path hub:didPath ; sh:name "Path of the DID" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:endpointPath ; sh:name "Path of the endpoints" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:stsClientId ; sh:name "Client of the token service" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:stsClientSecret ; sh:name "Its secret" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ;
+                  contreforts:secret true ] ;
+    sh:property [ sh:path hub:trustedIssuerDids ; sh:name "Issuers it trusts" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:knownHolderPids ; sh:name "Requests it expects" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:oid4vciClientId ; sh:name "Client its wallet authenticates as" ; sh:datatype xsd:string ; sh:maxCount 1 ] .

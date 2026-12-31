@@ -368,8 +368,7 @@ impl AppState {
     /// State with the identities, and the issuer's state or the credentials
     /// received, that `vault` holds. Fails rather than start without a part of it.
     pub fn with_vault(config: Config, vault: &dyn Vault) -> Result<Self, VaultError> {
-        let identity =
-            ServiceIdentity::with_keys(&config.did_host, config.mode.did_path_segment(), vault)?;
+        let identity = ServiceIdentity::with_keys(&config.did_host, &config.did_path, vault)?;
         let saved = vault.records(identity.own_did())?;
         let (records, store) = match config.mode {
             Mode::IssuerService => (Records::new(saved), CredentialStore::new()),

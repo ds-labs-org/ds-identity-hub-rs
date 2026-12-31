@@ -338,6 +338,9 @@ impl Vault for Disk {
         let full = self.full.clone();
         Ok(Box::new(Disk { full }))
     }
+    fn forget(&self, _: &str) -> Result<bool, StoreError> {
+        unreachable!("nothing is erased here")
+    }
 }
 
 impl RecordStore for Disk {

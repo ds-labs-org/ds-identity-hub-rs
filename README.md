@@ -157,6 +157,94 @@ simplified, or out of scope, and for a real, date-stamped conformance run
 against the official
 [Eclipse Dataspace TCK for DCP](https://github.com/eclipse-dataspacetck/dcp-tck).
 
+### Several identities in one process
+
+Behind the `multi-did` Cargo feature, off by default
+(`cargo build --features identity-hub-http/multi-did`). One process then
+hosts an issuer and any number of holders, under one domain. They share the
+listener and the vault. Each has its own DID, key, token service, client secret
+and credentials. Their names and paths are kept with the settings:
+
+```sh
+export CONFIG_STORE_PATH=… CONFIG_STORE_KEY_FILE=…   # see "Settings"
+# What applies to all. No IDENTITY_HUB_MODE.
+IDENTITY_HUB_DID_HOST=participant.example IDENTITY_HUB_INSECURE_HTTP=false \
+IDENTITY_HUB_TRUSTED_ISSUER_DIDS=did:web:participant.example:id:issuer \
+  identity-hub config import
+# Each identity. The variable is its client secret, which is never an argument.
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set issuer role=issuer-service
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set matrix role=credential-service
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set participant role=credential-service didPath=/
+identity-hub
+```
+
+| Identity | DID | DID document | Endpoints |
+| --- | --- | --- | --- |
+| `matrix` | `did:web:participant.example:id:matrix` | `/id/matrix/did.json` | `/dcp/matrix/…` |
+| `participant`, `didPath=/` | `did:web:participant.example` | `/.well-known/did.json` | `/dcp/participant/…` |
+
+| Field | Default | What it is |
+| --- | --- | --- |
+| `role` | required | `credential-service`, or `issuer-service` (one at most) |
+| `didPath` | `/id/<name>` | the path of the DID, `/` for the domain itself. It can't be changed: that would be another DID |
+| `endpointPath` | `/dcp/<name>` | what comes before each endpoint, `sts/token` included. That of an issuer can't be changed, nor its `role`: the credentials it issued say where its revocation lists are |
+| `stsClientId` | the name | the client of its token service |
+| `trustedIssuerDids` | the setting for all | whose credentials it accepts. Refused with a trusted issuers registry, which says it for all |
+| `knownHolderPids` | any | see the setting of that name |
+| `oid4vciClientId` | none | the OAuth client its wallet authenticates as, with its own key |
+
+The changes apply at the next start. `identity remove` forgets an identity but
+the vault keeps its key and its credentials: the same DID set again has them, under
+any name and client secret, and until then `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`
+does not apply to them.
+
+`identity purge <DID>` erases them from the vault, for good: the key, the credentials
+received and, for an issuer, its holders, records and revocation list. What the DID
+signed can't be verified any more, and the same DID set again has a new key. It refuses
+the DID of an identity: remove that first. Stop the hub, whose vault it is, or use the
+admin API. **The backups of the vault still have them.**
+
+An issuer that was alone in its hub keeps its DID with `didPath=/issuer-service`, but
+its endpoints move under its `endpointPath`: the revocation lists of the credentials it
+issued before are no longer where these say. Wait until they have expired.
+
+With OID4VCI, the metadata of an issuer at `/dcp/issuer` is at
+`/.well-known/openid-credential-issuer/dcp/issuer` and
+`/.well-known/oauth-authorization-server/dcp/issuer`, as those specifications
+say. `<endpointPath>/sts/token` is for the identity's own component: don't route
+it from outside.
+
+## Admin API
+
+With an admin token (`IDENTITY_HUB_ADMIN_TOKEN`) the hub, in either mode, has an API for
+its operator on a listener of its own, `IDENTITY_HUB_ADMIN_BIND` (default
+`127.0.0.1:8182`). No token, no listener. Each command of the program has an endpoint
+there:
+
+| Command | Endpoint (under `/v1alpha`) | Body, and answer |
+|---|---|---|
+| `config show` | `GET /settings` | `200 {"settings": {name: value}, "secrets": [name], "identities": [...]}`: of a secret, only that it is set |
+| `config import` | `PATCH /settings` | `{name: value}`, where `null` removes; `200 {"kept": [name], "removed": [name]}` |
+| `identity set NAME` | `PATCH /identities/{name}` | `{field: value}`, where `null` is the default and `stsClientSecret` the secret; `200` + the identity and its `did` |
+| `identity remove NAME` | `DELETE /identities/{name}` | `200 {"name", "did"}`; `404` |
+| `identity purge DID` | `POST /vault/purge` | `{"did": DID}`; `204`; `404` if the vault has nothing of it; `409` while an identity has it, or the hub hosts it |
+
+The names are those of "Settings", and the fields those of "Several identities in one
+process", whose endpoints need the `multi-did` feature. As with the commands, **the
+changes apply at the next start**, and what could not start is refused (`400`) and changes
+nothing. Two differences:
+
+- `IDENTITY_HUB_ISSUER_CONFIG` and `IDENTITY_HUB_EXTRA_ROOT_CERTS` are given as the content
+  itself, JSON and PEM, not as the path of a file.
+- A name that is not a setting is refused.
+
+Every request needs `Authorization: Bearer <admin token>`, else `401`. Errors are JSON
+`{"error"}`; `503` means that a command has the settings open: try again. Whoever has the
+token can change all the settings and erase a DID that is not hosted: keep the listener
+where only the operator reaches it.
+
+An Issuer Service has the following there too.
+
 ## Issuer Admin API (issuer-service mode)
 
 An operator API over the Issuer Service's credential catalog, holders,
@@ -248,6 +336,8 @@ All of this state is lost on restart, unless the hub has a vault (see
   role-agnostic compact-JWS and `did:web` primitives — see
   `ARCHITECTURE.md`, "Provenance" for how that crate relates to
   `ds-catalog-broker-rs`.
+- `identity-hub-identities` — the identities of one process and their paths,
+  as `contreforts-config` keeps them. Only in builds with `multi-did`.
 - `identity-hub-http` — the `axum` HTTP surface for both process modes,
   the `identity-hub` binary, and the real `dcp-tck-runtime` conformance
   test (`tests/dcp_tck.rs`).
@@ -269,6 +359,7 @@ repo (`docs/spikes/`, `docs/adr/`, `authority/`).
 crates/
   identity-hub-core/       domain types (did:web identities, DCP wire
                             messages, credential store, scope matcher, STS)
+  identity-hub-identities/ the identities of one process (`multi-did`)
   identity-hub-http/       HTTP surface, binary, and TCK conformance test
     src/
       config.rs             Mode/Config, and how the settings make one
@@ -277,7 +368,9 @@ crates/
       auth.rs                 Self-Issued ID Token validation
       handlers.rs             all DCP HTTP routes, both modes
       oid4vci.rs              OID4VCI issuer + wallet routes
-      main.rs                 the program: start, config import, config show
+      cli.rs                  the program: start, config import, config show
+      commands.rs             these commands over the admin API
+      main.rs                 `identity-hub`: cli.rs and nothing else
     tests/
       dcp_tck.rs              real dcp-tck-runtime conformance test
       dcp.tck.properties      TCK config bind-mounted into the container
@@ -340,6 +433,8 @@ two variables (and `RUST_LOG`) are the only ones the hub reads when it starts.
   running hub uses it from its next start.
 - `identity-hub config show` prints them; of a secret, only that it is set.
 
+The "Admin API" does both too, while the hub runs.
+
 A hub without settings does not start, nor one that is given a variable of the
 table with another value than the kept one, even an empty one: it would be
 ignored.
@@ -356,6 +451,8 @@ ignored.
 | `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS` | `7` | days after a credential expires when it, or the issuer's record of it, is deleted; at least 1 |
 | `IDENTITY_HUB_ALLOW_RESOLVE_HOSTS` | none | more hosts the hub may send requests to |
 | `IDENTITY_HUB_EXTRA_ROOT_CERTS` | none | PEM **files** of more certificate authorities to trust |
+| `IDENTITY_HUB_ADMIN_TOKEN` | none | **secret** bearer token of the admin API; without it there is none |
+| `IDENTITY_HUB_ADMIN_BIND` | `127.0.0.1:8182` | address of the admin API |
 | Credential Service | | |
 | `IDENTITY_HUB_TRUSTED_ISSUER_DIDS` | none | issuers whose credentials and offers are accepted |
 | `IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY` | none | URL of the registry that says it instead (feature `trusted-issuers-registry`) |
@@ -368,8 +465,6 @@ ignored.
 | Issuer Service | | |
 | `IDENTITY_HUB_ISSUER_CONFIG` | a `MembershipCredential` | JSON **file** of the credentials to issue |
 | `IDENTITY_HUB_HOLDER_APPROVAL` | `auto` | `auto` or `manual`: what happens to unknown DIDs |
-| `IDENTITY_HUB_ADMIN_TOKEN` | none | **secret** bearer token of the admin API; without it there is none |
-| `IDENTITY_HUB_ADMIN_BIND` | `127.0.0.1:8182` | address of the admin API |
 | `IDENTITY_HUB_PARTICIPANT_CONTEXT_ID` | `issuer` | the one `{pc}` the admin API answers to |
 
 Lists are separated by commas, and spaces around a value are dropped. The paths of
