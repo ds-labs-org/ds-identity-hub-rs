@@ -376,6 +376,22 @@ mod tests {
         assert_eq!(back, before[0]);
     }
 
+    /// They are in the credentials it issued, which are signed.
+    #[test]
+    fn where_the_revocation_lists_of_an_issuer_are_can_not_change() {
+        let before = [made(&[], "issuer", &[("role", "issuer-service")]).unwrap()];
+        let change = |field: &str, value: &str| {
+            let changes = [(field.to_string(), value.to_string())].into();
+            Identity::changed(&before, "issuer", &changes)
+        };
+        assert!(change("endpointPath", "/issuer").is_err());
+        assert!(change("role", "credential-service").is_err());
+        // The same is no change.
+        change("endpointPath", "/dcp/issuer").unwrap();
+        change("role", "issuer-service").unwrap();
+        change("stsClientId", "console").unwrap();
+    }
+
     #[test]
     fn identities_that_would_be_mixed_up_are_refused() {
         let a = made(&[], "a", &[]).unwrap();
@@ -388,6 +404,10 @@ mod tests {
             ("endpointPath", "/dcp/a/b"),
             ("endpointPath", "/dcp"),
             ("endpointPath", "/"),
+            ("endpointPath", "/id/a"),
+            ("endpointPath", "/id"),
+            ("didPath", "/dcp/a"),
+            ("didPath", "/dcp/a/b"),
             (SECRET, "a"),
         ] {
             let b = made(&[], "b", &[(field, value)]).unwrap();

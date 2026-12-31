@@ -814,5 +814,115 @@ mod tests {
         assert!(import(env.with(&[("BIND", "8080")])).is_err());
         assert!(remove_identity(env.with(&[]), "agent").is_err());
         assert_eq!(load(env.with(&[])).unwrap().services.len(), 1);
+        // Nor would it start without a setting for all.
+        assert!(error(import(env.with(&[("DID_HOST", "")]))).contains("come first"));
+        let new = Env::new();
+        let first = set_identity(new.with(&[("STS_CLIENT_SECRET", "s")]), "x", &role);
+        assert!(error(first).contains("come first"));
+    }
+
+    /// One that something else wrote, say.
+    #[cfg(feature = "multi-did")]
+    #[test]
+    fn an_identity_that_stops_the_hub_can_be_removed() {
+        let env = Env::new();
+        import(env.with(&[("DID_HOST", "p.example")])).unwrap();
+        let role = fields(&["role=credential-service"]);
+        set_identity(env.with(&[("STS_CLIENT_SECRET", "s")]), "matrix", &role).unwrap();
+        let path = [("endpointPath".to_string(), Some("no-slash".to_string()))].into();
+        let kind = identity_hub_identities::KIND;
+        Settings::from_env(&env.with(&[]))
+            .unwrap()
+            .with_graph(|graph| {
+                let at = Scope::Installation;
+                graph.set_declared_connector(at, kind, Some("matrix"), &path, &[], &[])
+            })
+            .unwrap();
+        assert!(error(load(env.with(&[]))).contains("no-slash"));
+        remove_identity(env.with(&[]), "matrix").unwrap();
+        assert!(error(load(env.with(&[]))).contains("no identity"));
+    }
+
+    /// An issuer knows a client by its key, and each holder has its own.
+    #[cfg(all(feature = "multi-did", feature = "oid4vci"))]
+    #[test]
+    fn each_holder_has_its_own_oid4vci_client() {
+        let env = Env::new();
+        let secret = |s: &str| env.with(&[("STS_CLIENT_SECRET", s)]);
+        import(env.with(&[("DID_HOST", "p.example")])).unwrap();
+        let matrix = fields(&["role=credential-service", "oid4vciClientId=wallet-1"]);
+        set_identity(secret("one"), "matrix", &matrix).unwrap();
+        set_identity(secret("two"), "other", &matrix[..1]).unwrap();
+        let services = load(env.with(&[])).unwrap().services;
+        let clients = services.iter().map(|c| c.oid4vci_client_id.as_deref());
+        assert_eq!(clients.collect::<Vec<_>>(), [Some("wallet-1"), None]);
+        let for_all = import(env.with(&[("OID4VCI_CLIENT_ID", "wallet")]));
+        assert!(error(for_all).contains("IDENTITY_HUB_OID4VCI_CLIENT_ID"));
+    }
+
+    #[cfg(all(feature = "multi-did", not(feature = "oid4vci")))]
+    #[test]
+    fn an_oid4vci_client_needs_the_feature() {
+        let env = Env::new();
+        import(env.with(&[("DID_HOST", "p.example")])).unwrap();
+        let matrix = fields(&["role=credential-service", "oid4vciClientId=wallet-1"]);
+        let refused = set_identity(env.with(&[("STS_CLIENT_SECRET", "s")]), "matrix", &matrix);
+        assert!(error(refused).contains("`oid4vci`"));
+    }
+
+    /// The registry replaces the list, so the hub would trust more than the identity says.
+    #[cfg(all(feature = "multi-did", feature = "trusted-issuers-registry"))]
+    #[test]
+    fn an_identity_has_no_trusted_issuers_of_its_own_with_a_registry() {
+        let registry = ("TRUSTED_ISSUERS_REGISTRY", "https://registry.example");
+        let trusting = fields(&["role=credential-service", "trustedIssuerDids=did:web:a"]);
+        let secret = ("STS_CLIENT_SECRET", "s");
+
+        let env = Env::new();
+        import(env.with(&[registry])).unwrap();
+        let refused = error(set_identity(env.with(&[secret]), "matrix", &trusting));
+        assert!(refused.contains("would be ignored"), "{refused}");
+        set_identity(env.with(&[secret]), "matrix", &trusting[..1]).unwrap();
+
+        let env = Env::new();
+        import(env.with(&[("DID_HOST", "p.example")])).unwrap();
+        set_identity(env.with(&[secret]), "matrix", &trusting).unwrap();
+        assert!(error(import(env.with(&[registry]))).contains("would be ignored"));
+    }
+
+    #[cfg(not(feature = "multi-did"))]
+    #[test]
+    fn identities_need_a_build_that_hosts_them() {
+        let declared = include_str!("../../identity-hub-identities/src/identities.ttl");
+        let (kind, label) = ("ds-identity-hub-identity", Some("matrix"));
+        let env = Env::new();
+        import(env.with(&MINIMUM)).unwrap();
+        {
+            register_connector_kind(kind, "HostedIdentity", false).unwrap();
+            let shapes = [shapes(), declared].concat();
+            let validator = ConnectorValidator::new(&shapes, &all_connector_kinds()).unwrap();
+            let var = env.with(&[]);
+            let at = |name| std::path::PathBuf::from(var(name).unwrap());
+            let store = ConfigStore::open_with_secrets(at(PATH), at(KEY_FILE), &shapes).unwrap();
+            let graph = ConfigGraph::with_validator(&store, validator.declarations(), &validator);
+            let fields = [
+                ("role", "credential-service"),
+                ("didPath", "/id/matrix"),
+                ("endpointPath", "/dcp/matrix"),
+                ("stsClientId", "matrix"),
+                ("stsClientSecret", "s"),
+            ];
+            let patch = fields.map(|(field, value)| (field.to_string(), Some(value.to_string())));
+            graph
+                .set_declared_connector(Scope::Installation, kind, label, &patch.into(), &[], &[])
+                .unwrap();
+        }
+        for refused in [
+            error(load(env.with(&[]))),
+            error(import(env.with(&[("DID_HOST", "a")]))),
+            error(show(env.with(&[]))),
+        ] {
+            assert!(refused.contains("`multi-did`"), "{refused}");
+        }
     }
 }
