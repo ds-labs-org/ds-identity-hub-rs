@@ -1280,7 +1280,8 @@ Decisions:
 
 **2026-12-31.** `Vault::change_key` replaces the key of a DID, and the service signs with the new one from its next
 start. The ids are `#dsp-key`, `#dsp-key-2` and so on. None is used twice, except after a backup of the vault is
-restored, or `identity purge`: the vault no longer knows then which were.
+restored, or `identity purge`: the vault no longer knows then which were. Unlike the other `identity` commands, this
+one doesn't need `multi-did`: a hub with one identity can have its key stolen too.
 
 - **The end of an old key is computed, not chosen.** Each issued credential is recorded with the id of the key that
   signed it. At startup the hub takes the last expiry for each old key: nobody has to know a date, and a

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
-use identity_hub_core::keys::EphemeralKeys;
+use identity_hub_core::keys::{EphemeralKeys, KeyChange};
 use identity_hub_core::records::Vault;
 use tracing_subscriber::filter::{FilterFn, filter_fn};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -34,17 +34,17 @@ const IDENTITIES: &str = "
                                     IDENTITY_HUB_STS_CLIENT_SECRET
        PROGRAM identity remove NAME forget it; the vault keeps its key and credentials
        PROGRAM identity purge DID   erase these from the vault, for good, once no identity
-                                    has the DID
-       PROGRAM identity change-key DID [--compromised]
-                                    give it a new key. What the old one signed stays valid
-                                    until it expires, unless the key was compromised";
+                                    has the DID";
 #[cfg(not(feature = "multi-did"))]
 const IDENTITIES: &str = "";
 
 const USAGE: &str = "usage: PROGRAM                 start
        PROGRAM config import   keep the settings given as variables
        PROGRAM config show     print the settings, without the secrets
-       PROGRAM --versionIDENTITIES
+       PROGRAM --version
+       PROGRAM identity change-key DID [--compromised]
+                                    give the DID a new key. What the old one signed stays
+                                    valid until it expires, unless the key was compromisedIDENTITIES
 
 Each command has an endpoint of the admin API too: see README.md, \"Admin API\".
 
@@ -70,7 +70,6 @@ fn variables() -> anyhow::Result<BTreeMap<String, String>> {
 }
 
 /// The vault, for a command that changes it. `endpoint` does the same while the hub runs.
-#[cfg(feature = "multi-did")]
 fn stopped_vault(files: Option<VaultFiles>, endpoint: &str) -> anyhow::Result<Box<dyn Vault>> {
     let files = files.ok_or_else(settings::no_vault)?;
     // To open it would make one.
@@ -189,9 +188,7 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
             println!("purged: {did}. Its key and its credentials are gone for good");
             return Ok(());
         }
-        #[cfg(feature = "multi-did")]
         ["identity", "change-key", did] | ["identity", "change-key", did, "--compromised"] => {
-            use identity_hub_core::keys::KeyChange;
             let (change, then) = match args.len() {
                 3 => (
                     KeyChange::Planned,
@@ -244,9 +241,7 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         .filter(|(name, _)| settings::is_place(name));
     let commands = Commands {
         place: place.map(|(k, v)| (k.clone(), v.clone())).collect(),
-        #[cfg(feature = "multi-did")]
         vault: vault.clone(),
-        #[cfg(feature = "multi-did")]
         hosted: states.clone(),
         one_at_a_time: Default::default(),
     };
