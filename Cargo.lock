@@ -1504,6 +1504,7 @@ dependencies = [
  "identity-hub-contreforts",
  "identity-hub-core",
  "identity-hub-graph",
+ "identity-hub-identities",
  "identity-hub-vault-oxdb",
  "p256",
  "rand 0.8.8",
@@ -1521,6 +1522,16 @@ dependencies = [
  "tracing-subscriber",
  "trusted-issuers-core",
  "uuid",
+]
+
+[[package]]
+name = "identity-hub-identities"
+version = "0.1.0"
+dependencies = [
+ "contreforts-config",
+ "contreforts-declaration",
+ "tempfile",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

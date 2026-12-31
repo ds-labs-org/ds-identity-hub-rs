@@ -11,6 +11,8 @@ use common::program::{Place, Running, free_port, text};
 
 const SECRET: &str = "q7Zk2VxPw9LrT4bNc8Hy1Mf6Js3Gd5Ae";
 const TOKEN: &str = "Xe5Rt8Yu1Io4Pa7Sd2Fg9Hj6Kl3Zx0Cv";
+/// With the most specific directive there is for the logs that have the secrets.
+const LOG_ALL: &str = "trace,shacl_rust::core::path=trace,shacl_rust::core::path[{message}]=trace";
 
 fn on_disk(dir: &Path, secret: &str) -> bool {
     // Its middle: a compressed file can cut the ends off.
@@ -50,7 +52,7 @@ async fn it_starts_with_the_settings_that_were_imported() {
             ("IDENTITY_HUB_ISSUER_CONFIG", &file),
             ("IDENTITY_HUB_TRUSTED_ISSUER_DID", "did:web:typo"),
             ("IDENTITY_HUB_HOLDER_APPROVAL", ""),
-            ("RUST_LOG", "trace"),
+            ("RUST_LOG", LOG_ALL),
         ],
     );
     let (said, warned) = (text(&imported.stdout), text(&imported.stderr));
@@ -147,4 +149,47 @@ fn it_does_not_start_on_settings_it_would_ignore() {
     for args in [&["credential-service"][..], &["--bind", "127.0.0.1:0"]] {
         assert!(refused(args, &[]).contains("IDENTITY_HUB_MODE"));
     }
+}
+
+#[cfg(feature = "multi-did")]
+#[tokio::test]
+async fn it_hosts_the_identities_that_were_set() {
+    let place = Place::new();
+    let port = free_port().await;
+    let bind = format!("127.0.0.1:{port}");
+    place.import(&[
+        ("IDENTITY_HUB_BIND", &bind),
+        ("IDENTITY_HUB_DID_HOST", &bind),
+    ]);
+    for (name, role) in [
+        ("issuer", "issuer-service"),
+        ("matrix", "credential-service"),
+    ] {
+        let role = format!("role={role}");
+        let secret = format!("{name}-{SECRET}");
+        let set = place.run(
+            &["identity", "set", name, &role],
+            &[
+                ("IDENTITY_HUB_STS_CLIENT_SECRET", &secret),
+                ("RUST_LOG", LOG_ALL),
+            ],
+        );
+        let said = [text(&set.stdout), text(&set.stderr)].concat();
+        assert!(set.status.success(), "{said}");
+        assert!(said.contains(&format!("didPath=/id/{name}")), "{said}");
+        assert!(!said.contains(SECRET), "{said}");
+    }
+    assert!(!on_disk(&place.0.path().join("config"), SECRET));
+    let _hub = place
+        .start(&format!("http://{bind}/id/matrix/did.json"))
+        .await;
+    let did = reqwest::get(format!("http://{bind}/id/issuer/did.json")).await;
+    let did: serde_json::Value = did.unwrap().json().await.unwrap();
+    let expected = format!("did:web:127.0.0.1%3A{port}:id:issuer");
+    assert_eq!(did["id"], expected);
+
+    // What stays behind is said.
+    let removed = place.run(&["identity", "remove", "matrix"], &[]);
+    let said = text(&removed.stdout);
+    assert!(said.contains("credentials"), "{said}");
 }

@@ -1,0 +1,16 @@
+[package]
+name = "identity-hub-identities"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "The identities that one ds-identity-hub-rs process hosts: a DID each, an issuer or a holder, with the paths of its document and of its endpoints, kept by contreforts-config."
+
+[dependencies]
+contreforts-config = { workspace = true }
+contreforts-declaration = { path = "../../vendor/contreforts-core/declaration" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -51,6 +51,22 @@ jobs:
       - name: Run tests (trusted-issuers-registry feature)
         run: cargo test -p identity-hub-http --features trusted-issuers-registry
 
+      # Several identities in one process: off by default too.
+      - name: Default build has no identities
+        run: "! cargo tree -e normal -p identity-hub-http | grep -q identity-hub-identities"
+
+      - name: Run clippy (multi-did feature)
+        run: |
+          for features in multi-did multi-did,trusted-issuers-registry; do
+            cargo clippy -p identity-hub-http --all-targets --features "$features" -- -D warnings
+          done
+          cargo clippy -p identity-hub-http --all-targets --no-default-features --features multi-did -- -D warnings
+
+      - name: Run tests (multi-did feature)
+        run: |
+          cargo test -p identity-hub-http --features multi-did
+          cargo test -p identity-hub-http --no-default-features --features multi-did
+
       # VC 1.1 (`vc11`), OID4VCI (`oid4vci`) and the vault (`vault-oxdb`)
       # are default features the hub must also work without. `--workspace` would
       # turn them back on.

@@ -191,17 +191,28 @@ impl Default for IssuerState {
     }
 }
 
-pub fn routes(config: &Config) -> Router<Arc<AppState>> {
+/// The metadata, which the specifications put at the root of the host, before the path of the issuer:
+/// `/.well-known/openid-credential-issuer/dcp/issuer`.
+pub fn well_known_routes(config: &Config) -> Router<Arc<AppState>> {
+    let at = |name: &str| format!("/.well-known/{name}{}", config.endpoint_path);
     match config.mode {
         Mode::IssuerService => Router::new()
             .route(
-                &format!("/.well-known/{CREDENTIAL_ISSUER_WELL_KNOWN}"),
+                &at(CREDENTIAL_ISSUER_WELL_KNOWN),
                 get(credential_issuer_metadata),
             )
             .route(
-                &format!("/.well-known/{AUTHORIZATION_SERVER_WELL_KNOWN}"),
+                &at(AUTHORIZATION_SERVER_WELL_KNOWN),
                 get(authorization_server_metadata),
-            )
+            ),
+        Mode::CredentialService => Router::new(),
+    }
+}
+
+/// The endpoints, under the path of the service.
+pub fn routes(config: &Config) -> Router<Arc<AppState>> {
+    match config.mode {
+        Mode::IssuerService => Router::new()
             .route("/oid4vci/offers", post(create_offer))
             .route("/oid4vci/offers/{id}", get(offer_by_reference))
             .route("/oid4vci/token", post(token))
