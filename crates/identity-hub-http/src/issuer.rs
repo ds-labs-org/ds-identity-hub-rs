@@ -682,10 +682,9 @@ pub struct IssuedCredential {
     pub format: CredentialFormat,
     pub issued_at: u64,
     pub expires_at: u64,
-    /// The key that signed it. The first one of the issuer for the records of earlier versions, which
-    /// don't say.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_id: Option<String>,
+    /// The key that signed it. Empty in the records of earlier versions until they are loaded.
+    #[serde(default)]
+    pub key_id: String,
     pub status: CredentialRecordStatus,
     pub status_list_index: usize,
     /// Whether the holder is known to have it. `false` while it is being
@@ -816,9 +815,13 @@ pub struct IssuedCredentials {
 }
 
 impl IssuedCredentials {
-    pub fn load(records: &Records) -> Result<Self, StoreError> {
+    /// `first` is the first key of the issuer, the only one that an earlier version had.
+    pub fn load(records: &Records, first: &str) -> Result<Self, StoreError> {
         let mut issued = Self::default();
-        for (id, credential) in records.load::<IssuedCredential>(Table::Credentials)? {
+        for (id, mut credential) in records.load::<IssuedCredential>(Table::Credentials)? {
+            if credential.key_id.is_empty() {
+                credential.key_id = first.to_string();
+            }
             let index = credential.status_list_index;
             if !issued.status_list.take(index) {
                 return Err(StoreError(format!(
@@ -866,13 +869,9 @@ impl IssuedCredentials {
         self.order.iter().filter_map(|id| self.records.get(id))
     }
 
-    /// When the last credential that `key_id` signed expires; 0 if there is none. `first` is the first
-    /// key of the issuer.
-    pub fn signed_until(&self, key_id: &str, first: &str) -> u64 {
-        let signed = self
-            .records
-            .values()
-            .filter(|c| c.key_id.as_deref().unwrap_or(first) == key_id);
+    /// When the last credential that `key_id` signed expires; 0 if there is none.
+    pub fn signed_until(&self, key_id: &str) -> u64 {
+        let signed = self.records.values().filter(|c| c.key_id == key_id);
         signed.map(|c| c.expires_at).max().unwrap_or_default()
     }
 

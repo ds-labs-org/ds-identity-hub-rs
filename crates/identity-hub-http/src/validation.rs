@@ -13,8 +13,9 @@
 //! `CredentialOfferTest` and their shared `org.eclipse.dataspacetck.dcp.system.cs`
 //! model classes, not guessed from test names alone.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+use dcp_core::DidDocument;
 use serde_json::Value;
 
 use identity_hub_core::credential::{CredentialFormat, JwtCredential};
@@ -153,6 +154,34 @@ pub fn check_known_holder_pid(
     }
 }
 
+/// The DID documents of issuers, by DID.
+pub type Issuers = HashMap<String, DidDocument>;
+
+/// Whether `credential` is of one of `issuers`, whose DID document no longer has the key that signed it:
+/// after a theft, the issuer withdraws it. Nobody can verify this credential any more, and a verifier like
+/// EDC refuses all that is presented with it.
+pub fn is_disowned(credential: &CredentialContainer, issuers: &Issuers) -> bool {
+    let Some(jws) = credential.payload.as_str() else {
+        return false;
+    };
+    let Ok((_, header, payload)) = dcp_core::decode_jws_unverified(jws) else {
+        return false;
+    };
+    let read = JwtCredential::read(&payload);
+    let issuer = read.as_ref().ok().and_then(|c| c.issuer().ok());
+    issuer
+        .and_then(|issuer| issuers.get(issuer))
+        .is_some_and(|document| verify_proof(jws, &header, document).is_err())
+}
+
+/// Checks the signature of `jws` with the key of `issuer` that its `header` names.
+fn verify_proof(jws: &str, header: &Value, issuer: &DidDocument) -> Result<(), String> {
+    let kid = header.get("kid").and_then(Value::as_str);
+    let kid = kid.ok_or("credential JWS has no kid header")?;
+    let key = dcp_core::find_verifying_key(issuer, kid)?;
+    dcp_core::verify_jws_signature(jws, &key)
+}
+
 /// Genuinely verifies every JWT-format credential container's own embedded
 /// JWS proof: resolves the credential's own `iss` claim's `did:web`
 /// document, finds the verification method named by the JWS `kid` header,
@@ -183,12 +212,15 @@ pub fn check_known_holder_pid(
 /// `vc11-sl2021/jwt`): the names and profile aliases, which are also those of
 /// the real TCK's own `CredentialFormat` enum (read out of
 /// `/app/tck-runtime.jar`), and [`GENERIC_JWT_LABELS`].
+///
+/// Returns the issuers with the DID documents it read, for [`is_disowned`].
 pub async fn verify_credential_proofs(
     http: &reqwest::Client,
     credentials: &[CredentialContainer],
     insecure_http: bool,
     outbound: &OutboundPolicy,
-) -> Result<(), ValidationError> {
+) -> Result<Issuers, ValidationError> {
+    let mut issuers = Issuers::new();
     for container in credentials {
         // A label naming one format holds the credential to it, as in EDC.
         let labelled = CredentialFormat::parse(&container.format);
@@ -216,9 +248,6 @@ pub async fn verify_credential_proofs(
         let vc_issuer = credential
             .issuer()
             .map_err(ValidationError::UnverifiableProof)?;
-        let kid = header.get("kid").and_then(Value::as_str).ok_or_else(|| {
-            ValidationError::UnverifiableProof("credential JWS has no kid header".to_string())
-        })?;
         // The credential's own issuer is data carried inside a message body
         // this service did not author - checked before `resolve_did`,
         // mirroring `auth::verify_bearer_token`'s ordering for the same
@@ -229,12 +258,10 @@ pub async fn verify_credential_proofs(
         let issuer_doc = dcp_core::resolve_did(http, vc_issuer, insecure_http)
             .await
             .map_err(ValidationError::UnverifiableProof)?;
-        let verifying_key = dcp_core::find_verifying_key(&issuer_doc, kid)
-            .map_err(ValidationError::UnverifiableProof)?;
-        dcp_core::verify_jws_signature(jws, &verifying_key)
-            .map_err(ValidationError::UnverifiableProof)?;
+        verify_proof(jws, &header, &issuer_doc).map_err(ValidationError::UnverifiableProof)?;
+        issuers.insert(vc_issuer.to_string(), issuer_doc);
     }
-    Ok(())
+    Ok(issuers)
 }
 
 /// Validates a `CredentialOfferMessage`'s own `credentials` array: it must

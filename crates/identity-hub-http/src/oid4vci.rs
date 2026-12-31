@@ -78,7 +78,7 @@ use crate::issuer::{
 };
 use crate::registry_trust::check_issuer;
 use crate::state::AppState;
-use crate::validation::{CLOCK_SKEW_SECS, verify_credential_proofs};
+use crate::validation::{CLOCK_SKEW_SECS, Issuers, is_disowned, verify_credential_proofs};
 
 /// Capacity of each issuer-side table - same order of magnitude, and same
 /// reasoning, as `state::MAX_TRACKED_REQUESTS`.
@@ -844,7 +844,7 @@ fn record_and_mint(
         format: definition.format,
         issued_at: minted.issued_at,
         expires_at: minted.expires_at,
-        key_id: Some(state.identity.own_key_id().to_string()),
+        key_id: state.identity.own_key_id().to_string(),
         status: CredentialRecordStatus::Active,
         status_list_index: index,
         // It is the answer to the holder's own request.
@@ -1244,6 +1244,7 @@ pub async fn redeem(
         dpop: dpop_bound,
         nonce: None,
     };
+    let mut issuers = Issuers::new();
     let mut containers = Vec::new();
     let mut stored = Vec::new();
     let mut not_stored = Vec::new();
@@ -1327,8 +1328,9 @@ pub async fn redeem(
                 continue;
             }
             for credential in credentials {
-                let (credential_type, format) =
+                let (credential_type, format, issuer) =
                     accept_issued_credential(state, &credential, own_did).await?;
+                issuers.extend(issuer);
                 stored.push(RedeemedCredential {
                     credential_configuration_id: config_id.clone(),
                     credential_type: credential_type.clone(),
@@ -1343,13 +1345,15 @@ pub async fn redeem(
     }
 
     if !containers.is_empty() {
-        state.store.store(StoredCredentialBatch {
+        let batch = StoredCredentialBatch {
             issuer_pid: format!("oid4vci:{}", Uuid::new_v4()),
             holder_pid: None,
             status: "ISSUED".to_string(),
             rejection_reason: None,
             credentials: containers,
-        })?;
+        };
+        let is_dead = |held: &CredentialContainer| is_disowned(held, &issuers);
+        state.store.store_and_forget(batch, is_dead)?;
     }
     tracing::info!(
         issuer = %offer.credential_issuer,
@@ -1466,12 +1470,12 @@ impl ResourceClient<'_> {
 /// when one is configured, else on the trusted-issuer allow-list), and -
 /// specific to a wallet
 /// pulling for itself - bound to this Credential Service's own DID.
-/// Returns the credential type to file it under, and its format.
+/// Returns the credential type to file it under, its format and its issuer.
 async fn accept_issued_credential(
     state: &AppState,
     credential: &Value,
     own_did: &str,
-) -> Result<(String, CredentialFormat), WalletError> {
+) -> Result<(String, CredentialFormat, Issuers), WalletError> {
     let jws = credential
         .as_str()
         .ok_or_else(|| WalletError::Rejected("credential is not a JWT string".to_string()))?;
@@ -1495,7 +1499,7 @@ async fn accept_issued_credential(
         payload: credential.clone(),
         format: read.format.profile().to_string(),
     };
-    verify_credential_proofs(
+    let issuer = verify_credential_proofs(
         &state.http,
         std::slice::from_ref(&probe),
         state.config.insecure_http,
@@ -1513,7 +1517,7 @@ async fn accept_issued_credential(
             "credential is outside its validity period".to_string(),
         ));
     }
-    Ok((credential_type, read.format))
+    Ok((credential_type, read.format, issuer))
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@
 //! fails presentation-flow tests even when every signature is otherwise
 //! valid. `did_document` below builds the full shape by hand instead.
 
+use std::sync::{Arc, Mutex, PoisonError};
+
 use dcp_core::{DcpKeyPair, now_secs};
 use p256::EncodedPoint;
 use p256::ecdsa::VerifyingKey;
@@ -49,7 +51,12 @@ pub struct ServiceIdentity {
     pub did_path: String,
     /// The keys that signed before this one.
     pub replaced: Vec<ReplacedKey>,
+    /// See [`Self::announce`].
+    next: Arc<Mutex<Option<PublicKey>>>,
 }
+
+/// The id of a key, and its two coordinates.
+type PublicKey = (String, ([u8; 32], [u8; 32]));
 
 /// A replaced key, which stays in the DID document as long as something that it signed may be read.
 #[derive(Debug, Clone)]
@@ -104,6 +111,7 @@ impl ServiceIdentity {
             key_pair: keys.load_or_create(&did_web(did_host, &did_path))?,
             did_path,
             replaced: Vec::new(),
+            next: Arc::default(),
         })
     }
 
@@ -121,6 +129,13 @@ impl ServiceIdentity {
 
     pub fn own_key_id(&self) -> &str {
         &self.key_pair.own_key_id
+    }
+
+    /// Publishes the key that signs from the next start, in place of one announced before. Whoever keeps the
+    /// DID document for a while knows it by then: EDC does for 5 minutes, and refuses an unknown key.
+    pub fn announce(&self, next: &DcpKeyPair) {
+        let key = (next.own_key_id.clone(), next.public_key_xy);
+        *self.next.lock().unwrap_or_else(PoisonError::into_inner) = Some(key);
     }
 
     /// The key `key_id`, if a token that it signed for this identity may still be used at `now`.
@@ -147,14 +162,17 @@ impl ServiceIdentity {
     }
 
     fn did_document_at(&self, services: &[(&str, &str)], now: u64) -> Value {
+        let next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
         let own = (self.own_key_id(), &self.key_pair.public_key_xy);
+        let next = next.as_ref().map(|(id, key)| (id.as_str(), key));
+        let current: Vec<_> = std::iter::once(own).chain(next).collect();
         let published = self.replaced.iter().filter(|k| k.is_published(now));
         let published = published.map(|k| (k.key.key_id.as_str(), &k.key.public_key_xy));
-        let keys: Vec<_> = std::iter::once(own).chain(published).collect();
+        let keys: Vec<_> = current.iter().copied().chain(published).collect();
         let proves: Vec<_> = keys.iter().map(|(id, _)| *id).collect();
         let recent = self.replaced.iter().filter(|k| k.may_have_tokens(now));
         let recent = recent.map(|k| k.key.key_id.as_str());
-        let acts: Vec<_> = std::iter::once(own.0).chain(recent).collect();
+        let acts: Vec<_> = current.iter().map(|k| k.0).chain(recent).collect();
         json!({
             "@context": DID_CONTEXT,
             "id": self.own_did(),

@@ -430,14 +430,13 @@ impl AppState {
         let now = dcp_core::now_secs();
         let definitions = DefinitionCatalog::load(&config.issuer, now, &records)?;
         let holders = HolderRegistry::load(&records)?;
-        let issued = IssuedCredentials::load(&records)?;
+        let issued = IssuedCredentials::load(&records, &key_id(identity.own_did(), 1))?;
         let requests = RequestTable::load(MAX_TRACKED_REQUESTS, &issued, now, &records)?;
         // Only this process signs from now on, so the last credential of a replaced key is known.
-        let first = key_id(identity.own_did(), 1);
         let retired = vault.retired(identity.own_did(), now)?.into_iter();
         identity.replaced = retired
             .map(|key| ReplacedKey {
-                signed_until: issued.signed_until(&key.key_id, &first),
+                signed_until: issued.signed_until(&key.key_id),
                 key,
             })
             .collect();

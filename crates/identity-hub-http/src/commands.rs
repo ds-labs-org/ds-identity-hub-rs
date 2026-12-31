@@ -9,7 +9,8 @@
 //! | `identity purge DID` | `POST /v1alpha/vault/purge` |
 //! | `identity change-key DID` | `POST /v1alpha/vault/change-key` |
 //!
-//! They do what the commands do, with `crate::settings`, and like them for the next start. The store of
+//! They do what the commands do, with `crate::settings`, and like them for the next start. Only a new key
+//! is published before, for those who keep the DID document for a while. The store of
 //! the settings is opened for each request only, so the command line can have it in between. The vault is
 //! the hub's while it runs: only this API can change a key in it then, or erase what the hub does not
 //! host.
@@ -24,10 +25,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 #[cfg(feature = "multi-did")]
-use identity_hub_core::records::Vault;
+use identity_hub_core::{identity::ServiceIdentity, records::Vault};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+#[cfg(feature = "multi-did")]
+use crate::AppState;
 use crate::admin::{error, parse_body};
 use crate::settings::{self, Refused};
 
@@ -36,9 +39,9 @@ pub(crate) struct Commands {
     pub place: BTreeMap<String, String>,
     #[cfg(feature = "multi-did")]
     pub vault: Option<Arc<dyn Vault>>,
-    /// The DIDs that this process hosts.
+    /// The services that this process hosts.
     #[cfg(feature = "multi-did")]
-    pub hosted: Vec<String>,
+    pub hosted: Vec<Arc<AppState>>,
     /// The store can only be opened once.
     pub one_at_a_time: Mutex<()>,
 }
@@ -63,6 +66,13 @@ pub(crate) fn routes(commands: Commands) -> Router {
 }
 
 impl Commands {
+    /// The identity `did`, if this process hosts it.
+    #[cfg(feature = "multi-did")]
+    fn hosted(&self, did: &str) -> Option<&ServiceIdentity> {
+        let mut identities = self.hosted.iter().map(|state| &state.identity);
+        identities.find(|identity| identity.own_did() == did)
+    }
+
     /// The variables that a command would have, with `given`.
     fn env(&self, given: BTreeMap<String, String>) -> impl Fn(&str) -> Option<String> {
         let mut variables = given;
@@ -229,7 +239,7 @@ mod identities {
         commands
             .run(move |commands| {
                 settings::purge(commands.env(BTreeMap::new()), &did, |_| {
-                    if commands.hosted.contains(&did) {
+                    if commands.hosted(&did).is_some() {
                         let why = format!("the hub hosts {did} until its next start");
                         return Err(Refused::Conflict(why).into());
                     }
@@ -264,7 +274,17 @@ mod identities {
                 settings::change_key(commands.env(BTreeMap::new()), &did, |_| {
                     let vault = commands.vault.as_ref();
                     let vault = vault.ok_or_else(settings::no_vault)?;
-                    settings::new_key(vault.as_ref(), &did, change)
+                    let changed = settings::new_key(vault.as_ref(), &did, change)?;
+                    if let (Some(_), Some(identity)) = (&changed, commands.hosted(&did)) {
+                        match vault.load_or_create(&did) {
+                            Ok(next) => identity.announce(&next),
+                            // The change is done all the same.
+                            Err(e) => {
+                                tracing::warn!(error = %e, "the new key is not published yet")
+                            }
+                        }
+                    }
+                    Ok(changed)
                 })
             })
             .await?;

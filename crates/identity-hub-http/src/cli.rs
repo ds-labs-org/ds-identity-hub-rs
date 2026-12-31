@@ -247,10 +247,7 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         #[cfg(feature = "multi-did")]
         vault: vault.clone(),
         #[cfg(feature = "multi-did")]
-        hosted: states
-            .iter()
-            .map(|s| s.identity.own_did().to_string())
-            .collect(),
+        hosted: states.clone(),
         one_at_a_time: Default::default(),
     };
     let admin = match build_hub_admin(&states, commands) {
