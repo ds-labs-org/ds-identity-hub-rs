@@ -6,7 +6,10 @@ use std::collections::BTreeMap;
 use axum::Router;
 use identity_hub_core::keys::EphemeralKeys;
 use identity_hub_core::records::Vault;
+use tracing_subscriber::filter::{FilterFn, filter_fn};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::{Startup, VaultFiles};
 use crate::{AppState, Mode, build_admin, build_together, settings, start_tasks};
@@ -23,10 +26,11 @@ const IDENTITIES: &str = "
        PROGRAM identity set NAME [FIELD=VALUE ...]
                                     make an identity, or change it. FIELD is role
                                     (credential-service or issuer-service), didPath,
-                                    endpointPath, stsClientId, trustedIssuerDids or
-                                    knownHolderPids; no value is the default. Its secret is
-                                    the variable IDENTITY_HUB_STS_CLIENT_SECRET
-       PROGRAM identity remove NAME forget it; the vault keeps its key";
+                                    endpointPath, stsClientId, trustedIssuerDids,
+                                    knownHolderPids or oid4vciClientId; no value is the
+                                    default. Its secret is the variable
+                                    IDENTITY_HUB_STS_CLIENT_SECRET
+       PROGRAM identity remove NAME forget it; the vault keeps its key and credentials";
 #[cfg(not(feature = "multi-did"))]
 const IDENTITIES: &str = "";
 
@@ -77,17 +81,14 @@ fn exit_on_vault_error(err: impl std::fmt::Display) -> ! {
     std::process::exit(1);
 }
 
-/// What `RUST_LOG` says, but never the debug logs of the validator of the settings: they have the values
-/// it checks, secrets included.
-fn log_filter() -> tracing_subscriber::EnvFilter {
-    let filter =
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    // The second too: a longer target would win over the first.
-    ["shacl_rust=warn", "shacl_rust::core::path=warn"]
-        .into_iter()
-        .fold(filter, |filter, cap| {
-            filter.add_directive(cap.parse().expect("a valid directive"))
-        })
+/// Refuses the debug logs of the validator of the settings: they have the values it checks, secrets
+/// included. `contreforts-config` silences them in its own thread only, and with more than one shape the
+/// validator has others. Not directives of the `RUST_LOG` filter, where a more specific one would win.
+fn without_secrets() -> FilterFn {
+    filter_fn(|event| {
+        let validator = event.target().split("::").next() == Some("shacl_rust");
+        !validator || *event.level() <= tracing::Level::WARN
+    })
 }
 
 /// Runs with the arguments and the variables of the process.
@@ -103,7 +104,11 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
     };
     tracing_subscriber::fmt()
         .with_writer(log)
-        .with_env_filter(log_filter())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .finish()
+        .with(without_secrets())
         .init();
 
     let variables = variables()?;
@@ -145,7 +150,10 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         #[cfg(feature = "multi-did")]
         ["identity", "remove", name] => {
             settings::remove_identity(variable, name)?;
-            println!("removed: {name}. The vault keeps its key");
+            println!(
+                "removed: {name}. The vault keeps its key and its credentials, for whoever has the \
+                 same DID next"
+            );
             return Ok(());
         }
         _ => anyhow::bail!("{usage}"),

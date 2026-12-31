@@ -1210,6 +1210,9 @@ so none can take the wrong one.
 - `identity-hub-identities` declares an identity as a kind of
   `contreforts-config`, and refuses paths that overlap. `src/settings.rs` makes
   each a `Config`, from the settings for all and what the identity has itself.
+- The role and `endpointPath` of an issuer can't be changed: the URLs of its
+  revocation lists are in the credentials it signed.
+- A build without the feature refuses a store that has identities.
 - The program is `identity_hub_http::cli::run`, so another program can be the
   hub too, with routes of its own.
 

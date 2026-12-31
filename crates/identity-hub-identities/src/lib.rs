@@ -10,7 +10,8 @@
 //! | `endpointPath` | `/dcp/<name>` | where its endpoints are, which its DID document says |
 //!
 //! `didPath` can't change, since it is the identity: whoever knows the DID would no longer find it.
-//! `endpointPath` can.
+//! Nor can the role and the `endpointPath` of an issuer: the credentials it issued say where its
+//! revocation lists are, and are signed. The `endpointPath` of a holder can.
 
 use std::collections::BTreeMap;
 
@@ -23,13 +24,14 @@ pub const SHAPES: &str = include_str!("identities.ttl");
 
 /// The fields that [`Identity::changed`] takes, as they are kept. The secret is apart, since what is
 /// given on a command line is seen by others.
-pub const FIELDS: [&str; 6] = [
+pub const FIELDS: [&str; 7] = [
     "role",
     "didPath",
     "endpointPath",
     "stsClientId",
     "trustedIssuerDids",
     "knownHolderPids",
+    "oid4vciClientId",
 ];
 pub const SECRET: &str = "stsClientSecret";
 
@@ -171,10 +173,22 @@ impl Identity {
                 None => new.fields.remove(field),
             };
         }
-        if before.is_some_and(|b| b.get("didPath") != new.get("didPath")) {
+        let differs = |field| before.is_some_and(|b| b.get(field) != new.get(field));
+        if differs("didPath") {
             return invalid(format!(
                 "didPath of {name} can't change: it is the identity. Remove {name}, then set it again"
             ));
+        }
+        if before.is_some_and(|b| b.role() == Role::IssuerService) {
+            for field in ["role", "endpointPath"] {
+                if differs(field) {
+                    return invalid(format!(
+                        "{field} of {name} can't change: the credentials it issued say where its \
+                         revocation lists are. If none is valid any more, remove {name}, then set it \
+                         again"
+                    ));
+                }
+            }
         }
         new.check()?;
         Ok(new)
@@ -235,6 +249,12 @@ impl Identity {
     pub fn known_holder_pids(&self) -> Option<&str> {
         self.get("knownHolderPids")
     }
+
+    /// What its wallet authenticates as. An issuer knows a client by its key, and each identity has
+    /// its own.
+    pub fn oid4vci_client_id(&self) -> Option<&str> {
+        self.get("oid4vciClientId")
+    }
 }
 
 /// Whether one process can host them all.
@@ -261,6 +281,12 @@ pub fn check_together(identities: &[Identity]) -> Result<(), Invalid> {
                     "{both} have the same endpointPath, or one is inside the other"
                 ));
             }
+            let did_within = |x: &str, b: &Identity| within(x, &format!("/{}", b.did_path()));
+            if did_within(x, b) || did_within(y, a) {
+                return invalid(format!(
+                    "{both}: the didPath of one is inside the endpointPath of the other"
+                ));
+            }
             if a.sts_client_secret() == b.sts_client_secret() {
                 return invalid(format!(
                     "{both} have the same secret, so each could act as the other"
@@ -271,12 +297,17 @@ pub fn check_together(identities: &[Identity]) -> Result<(), Invalid> {
     Ok(())
 }
 
-/// The identities that are kept, by name.
-pub fn list(graph: &ConfigGraph) -> Result<Vec<Identity>, ConfigGraphError> {
+/// The names of the identities that are kept, even of one that [`list`] refuses.
+pub fn names(graph: &ConfigGraph) -> Result<Vec<String>, ConfigGraphError> {
     let mut names = graph.list_declared_connector_labels(Scope::Installation, KIND)?;
     names.sort();
+    Ok(names)
+}
+
+/// The identities that are kept, by name.
+pub fn list(graph: &ConfigGraph) -> Result<Vec<Identity>, ConfigGraphError> {
     let mut identities = Vec::new();
-    for name in names {
+    for name in names(graph)? {
         let kept = graph.get_declared_connector(Scope::Installation, KIND, Some(&name))?;
         let mut fields = kept.unwrap_or_default();
         fields.remove("label");

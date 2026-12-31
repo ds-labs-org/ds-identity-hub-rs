@@ -187,18 +187,26 @@ identity-hub
 | --- | --- | --- |
 | `role` | required | `credential-service`, or `issuer-service` (one at most) |
 | `didPath` | `/id/<name>` | the path of the DID, `/` for the domain itself. It can't be changed: that would be another DID |
-| `endpointPath` | `/dcp/<name>` | what comes before each endpoint, `sts/token` included |
+| `endpointPath` | `/dcp/<name>` | what comes before each endpoint, `sts/token` included. That of an issuer can't be changed, nor its `role`: the credentials it issued say where its revocation lists are |
 | `stsClientId` | the name | the client of its token service |
-| `trustedIssuerDids` | the setting for all | whose credentials it accepts |
+| `trustedIssuerDids` | the setting for all | whose credentials it accepts. Refused with a trusted issuers registry, which says it for all |
 | `knownHolderPids` | any | see the setting of that name |
+| `oid4vciClientId` | none | the OAuth client its wallet authenticates as, with its own key |
 
 The changes apply at the next start. `identity remove` forgets an identity but
-the vault keeps its key, so the same DID set again has the same key. With
-OID4VCI, the metadata of an issuer at `/dcp/issuer` is at
+the vault keeps its key and its credentials: the same DID set again has them, under
+any name and client secret, and until then `IDENTITY_HUB_CREDENTIAL_RETENTION_DAYS`
+does not apply to them.
+
+An issuer that was alone in its hub keeps its DID with `didPath=/issuer-service`, but
+its endpoints move under its `endpointPath`: the revocation lists of the credentials it
+issued before are no longer where these say. Wait until they have expired.
+
+With OID4VCI, the metadata of an issuer at `/dcp/issuer` is at
 `/.well-known/openid-credential-issuer/dcp/issuer` and
 `/.well-known/oauth-authorization-server/dcp/issuer`, as those specifications
-say. `<endpointPath>/sts/token` is for the identity's own component: don't
-route it from outside.
+say. `<endpointPath>/sts/token` is for the identity's own component: don't route
+it from outside.
 
 ## Issuer Admin API (issuer-service mode)
 

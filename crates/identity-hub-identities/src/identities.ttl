@@ -16,4 +16,5 @@ hub:HostedIdentityShape a sh:NodeShape ;
     sh:property [ sh:path hub:stsClientSecret ; sh:name "Its secret" ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ;
                   contreforts:secret true ] ;
     sh:property [ sh:path hub:trustedIssuerDids ; sh:name "Issuers it trusts" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
-    sh:property [ sh:path hub:knownHolderPids ; sh:name "Requests it expects" ; sh:datatype xsd:string ; sh:maxCount 1 ] .
+    sh:property [ sh:path hub:knownHolderPids ; sh:name "Requests it expects" ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path hub:oid4vciClientId ; sh:name "Client its wallet authenticates as" ; sh:datatype xsd:string ; sh:maxCount 1 ] .

@@ -85,12 +85,15 @@ fn shapes() -> &'static str {
 
 /// What each identity has of its own, when there are some.
 #[cfg(feature = "multi-did")]
-const OWN: [&str; 4] = [
+const OWN: [&str; 5] = [
     "IDENTITY_HUB_MODE",
     "IDENTITY_HUB_STS_CLIENT_ID",
     STS_SECRET,
     "IDENTITY_HUB_KNOWN_HOLDER_PIDS",
+    OID4VCI_CLIENT_ID,
 ];
+#[cfg(feature = "multi-did")]
+const OID4VCI_CLIENT_ID: &str = "IDENTITY_HUB_OID4VCI_CLIENT_ID";
 
 static VALIDATOR: LazyLock<Result<ConnectorValidator, String>> = LazyLock::new(|| {
     #[cfg(feature = "multi-did")]
@@ -129,7 +132,23 @@ impl Settings {
         f(&graph).map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// A build without the feature would host none of them, and say nothing.
+    #[cfg(not(feature = "multi-did"))]
+    fn refuse_identities(&self) -> anyhow::Result<()> {
+        let found = self.0.select(
+            "SELECT ?i WHERE { GRAPH ?g { \
+             ?i a <https://ds42.org/ontologies/ds-identity-hub-rs/config#HostedIdentity> } } LIMIT 1",
+        )?;
+        anyhow::ensure!(
+            found.is_empty(),
+            "{PATH} has identities, which need a build with the feature `multi-did`"
+        );
+        Ok(())
+    }
+
     fn read(&self) -> anyhow::Result<Values> {
+        #[cfg(not(feature = "multi-did"))]
+        self.refuse_identities()?;
         let stored = self
             .with_graph(|graph| graph.get_declared_connector(Scope::Installation, KIND, None))?
             .unwrap_or_default();
@@ -195,7 +214,7 @@ fn startup_with(kept: &Values, get: impl Fn(&str) -> Option<String>) -> anyhow::
 /// The identities of the store, each a service of the one process.
 #[cfg(feature = "multi-did")]
 mod identities {
-    use identity_hub_identities::{Identity, SECRET, check_together, list, remove, set};
+    use identity_hub_identities::{Identity, SECRET, check_together, list, names, remove, set};
 
     use super::*;
 
@@ -207,6 +226,20 @@ mod identities {
 
     /// The settings with which `identity` is a service.
     fn of(identity: &Identity, kept: &Values) -> anyhow::Result<Startup> {
+        let name = &identity.name;
+        // What would be ignored must not look as if it applied.
+        anyhow::ensure!(
+            identity.trusted_issuer_dids().is_none()
+                || !kept.contains_key("IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY"),
+            "identity {name}: trustedIssuerDids would be ignored, as IDENTITY_HUB_TRUSTED_ISSUERS_REGISTRY says whom to trust"
+        );
+        if identity.oid4vci_client_id().is_some()
+            && let Some(feature) = missing_feature(OID4VCI_CLIENT_ID)
+        {
+            anyhow::bail!(
+                "identity {name}: oid4vciClientId needs a build with the feature `{feature}`"
+            );
+        }
         startup_with(kept, |name| match name {
             "IDENTITY_HUB_MODE" => Some(identity.role().as_str().into()),
             "IDENTITY_HUB_DID_PATH" => Some(identity.did_path().into()),
@@ -214,6 +247,7 @@ mod identities {
             "IDENTITY_HUB_STS_CLIENT_ID" => Some(identity.sts_client_id().into()),
             STS_SECRET => Some(identity.sts_client_secret().into()),
             "IDENTITY_HUB_KNOWN_HOLDER_PIDS" => identity.known_holder_pids().map(String::from),
+            OID4VCI_CLIENT_ID => identity.oid4vci_client_id().map(String::from),
             "IDENTITY_HUB_TRUSTED_ISSUER_DIDS" if identity.trusted_issuer_dids().is_some() => {
                 identity.trusted_issuer_dids().map(String::from)
             }
@@ -230,6 +264,11 @@ mod identities {
             );
             return super::startup(kept);
         }
+        // `load` refuses it too.
+        anyhow::ensure!(
+            !kept.is_empty(),
+            "the settings for all come first, and {PATH} has none: {IMPORT}"
+        );
         let both: Vec<_> = OWN.into_iter().filter(|n| kept.contains_key(n)).collect();
         anyhow::ensure!(
             both.is_empty(),
@@ -286,10 +325,11 @@ mod identities {
         Ok(new)
     }
 
-    /// Forgets the identity `name`. The vault keeps its key, so the same DID set again is the same identity.
+    /// Forgets the identity `name`, even one that the hub refuses to start with. The vault keeps its key
+    /// and its credentials, so the same DID set again is the same identity.
     pub fn remove_identity(env: impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<()> {
         let settings = Settings::from_env(&env)?;
-        let found = settings.identities()?.iter().any(|i| i.name == name);
+        let found = settings.with_graph(names)?.iter().any(|n| n == name);
         anyhow::ensure!(found, "there is no identity {name}");
         settings.with_graph(|graph| remove(graph, name))
     }
