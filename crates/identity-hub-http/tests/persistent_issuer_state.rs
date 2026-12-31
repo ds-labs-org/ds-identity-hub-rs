@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use dcp_core::{DcpKeyPair, decode_jws_unverified, now_secs, sign_jws};
 use identity_hub_core::identity::ServiceIdentity;
-use identity_hub_core::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use identity_hub_core::keys::{EphemeralKeys, KeyChange, KeyStore, KeyStoreError};
 use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use identity_hub_http::config::HolderApproval;
 use identity_hub_http::{AppState, Config, Mode, build_admin, build_with_vault, start_tasks};
@@ -786,4 +786,72 @@ async fn two_credentials_with_the_same_index_stop_the_start() {
     disk.records.lock().unwrap().push(twin);
     let why = refusal_to_start(&disk);
     assert!(why.contains("is not free"), "{why}");
+}
+
+/// The ids of the keys in the hub's DID document, and that of the one that signs its list of revocations.
+async fn published(hub: &Hub) -> (Vec<String>, String) {
+    let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+    let (_, doc) = call(&hub.public, get("/issuer-service/did.json")).await;
+    let methods = doc["verificationMethod"].as_array().unwrap().iter();
+    let ids = methods.map(|m| m["id"].as_str().unwrap().to_string());
+    let (_, list) = call(&hub.public, get("/statuslist/bitstring")).await;
+    let (_, header, _) = decode_jws_unverified(list.as_str().unwrap()).unwrap();
+    (ids.collect(), header["kid"].as_str().unwrap().to_string())
+}
+
+#[tokio::test]
+async fn a_planned_key_change_keeps_what_was_issued_valid() {
+    let dir = vault_dir();
+    let holder = Holder::spawn().await;
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    let first = hub.state.identity.own_key_id().to_string();
+    let credential = hub.issue(&holder).await;
+    drop(hub);
+    let changed = open_vault(dir.path())
+        .change_key(first.split('#').next().unwrap(), KeyChange::Planned)
+        .unwrap()
+        .unwrap();
+
+    // Twice: the second start must not forget it either.
+    for _ in 0..2 {
+        let hub = boot(dir.path(), HolderApproval::Auto);
+        let (keys, signer) = published(&hub).await;
+        assert_eq!(keys, [changed.clone(), first.clone()]);
+        assert_eq!(signer, changed);
+        let replaced = &hub.state.identity.replaced[0];
+        let expires = hub.state.issued.lock().unwrap();
+        let expires = expires.get(credential["id"].as_str().unwrap()).unwrap().expires_at;
+        assert_eq!(replaced.signed_until, expires);
+    }
+
+    // A credential of the new key doesn't keep the old one.
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    hub.issue(&holder).await;
+    drop(hub);
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    let issued = hub.state.issued.lock().unwrap();
+    let newest = issued.all().map(|c| c.expires_at).max().unwrap();
+    assert!(hub.state.identity.replaced[0].signed_until <= newest);
+    let by_key = |id: &str| issued.all().filter(|c| c.key_id.as_deref() == Some(id)).count();
+    assert_eq!((by_key(&first), by_key(&changed)), (1, 1));
+}
+
+#[tokio::test]
+async fn a_stolen_key_is_no_longer_published() {
+    let dir = vault_dir();
+    let holder = Holder::spawn().await;
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    let did = hub.state.identity.own_did().to_string();
+    let credential = hub.issue(&holder).await;
+    drop(hub);
+    let changed = open_vault(dir.path())
+        .change_key(&did, KeyChange::Compromised)
+        .unwrap()
+        .unwrap();
+
+    let hub = boot(dir.path(), HolderApproval::Auto);
+    assert_eq!(published(&hub).await, (vec![changed.clone()], changed));
+    // The rest is as it was: the holder is still approved, and gets another one.
+    assert_eq!(hub.revoke(&credential).await, StatusCode::OK);
+    hub.issue(&holder).await;
 }

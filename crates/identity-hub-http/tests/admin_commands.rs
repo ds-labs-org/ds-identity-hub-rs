@@ -219,6 +219,8 @@ async fn the_commands_need_the_admin_token() {
         (Method::PATCH, "/identities/x"),
         (Method::DELETE, "/identities/x"),
         (Method::POST, "/vault/purge"),
+        #[cfg(feature = "multi-did")]
+        (Method::POST, "/vault/change-key"),
     ] {
         let url = format!("http://{}/v1alpha{path}", hub.admin);
         let ask = || http.request(method.clone(), &url).json(&json!({}));
@@ -472,5 +474,63 @@ mod purge {
         let after = all_kept(&hub, [&issuer, &matrix]);
         assert_eq!(after[0], before[0]);
         assert_ne!(after[1].0, before[1].0);
+    }
+
+    /// The ids of the keys in the DID document of `matrix`.
+    async fn keys(hub: &Hub) -> Vec<String> {
+        let url = format!("http://{}/id/matrix/did.json", hub.bind);
+        let document: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+        let keys = document["verificationMethod"].as_array().unwrap().iter();
+        let ids = keys.map(|k| k["id"].as_str().unwrap().to_string());
+        ids.collect()
+    }
+
+    /// `identity change-key`, both ways to ask.
+    #[tokio::test]
+    async fn the_key_of_an_identity_is_changed() {
+        let mut hub = hub().await;
+        let matrix = hub.did("matrix");
+        let [first, second, third] =
+            ["", "-2", "-3"].map(|n| format!("{matrix}#dsp-key{n}"));
+        let path = "/vault/change-key";
+        hub.start("/id/matrix").await;
+        assert_eq!(keys(&hub).await, [first.clone()]);
+
+        for body in [
+            json!({}),
+            json!({"did": matrix}),
+            json!({"did": matrix, "compromised": "no"}),
+            json!({"did": "matrix", "compromised": false}),
+        ] {
+            hub.refused(StatusCode::BAD_REQUEST, Method::POST, path, body)
+                .await;
+        }
+        let unknown = json!({"did": hub.did("matrlx"), "compromised": false});
+        hub.refused(StatusCode::NOT_FOUND, Method::POST, path, unknown)
+            .await;
+
+        let body = json!({"did": matrix, "compromised": false});
+        let (status, answer) = hub.ask(Method::POST, path, body).await;
+        assert_eq!((status, &answer), (StatusCode::OK, &json!({"keyId": second})));
+        // As with the settings, for the next start.
+        assert_eq!(keys(&hub).await, [first.clone()]);
+        hub.start("/id/matrix").await;
+        assert_eq!(keys(&hub).await, [second.clone(), first]);
+
+        // The vault is the hub's while it runs.
+        let args = ["identity", "change-key", &matrix, "--compromised"];
+        let output = hub.place.run(&args, &[]);
+        let said = text(&output.stderr);
+        assert!(!output.status.success() && said.contains("admin API"), "{said}");
+        hub.stop();
+        let said = hub.run(&args, &[]);
+        assert!(said.contains(&third), "{said}");
+        hub.start("/id/matrix").await;
+        assert_eq!(keys(&hub).await, [third]);
+
+        hub.stop();
+        let output = hub.place.run(&["identity", "change-key", &hub.did("matrlx")], &[]);
+        assert!(!output.status.success());
+        assert!(text(&output.stderr).contains("nothing"));
     }
 }

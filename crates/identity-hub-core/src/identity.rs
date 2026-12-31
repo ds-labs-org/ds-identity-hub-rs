@@ -162,4 +162,53 @@ mod tests {
             json!("http://localhost:9999")
         );
     }
+
+    /// Its replaced key is in the document as long as something that it signed may be read.
+    #[test]
+    fn a_replaced_key_is_published_until_what_it_signed_has_expired() {
+        let old = ServiceIdentity::new("hub.example", "id/issuer");
+        let mut identity = ServiceIdentity::new("hub.example", "id/issuer");
+        identity.key_pair.own_key_id = format!("{}#dsp-key-2", identity.own_did());
+        let signed_until = 10 * DAY;
+        identity.replaced = vec![ReplacedKey {
+            key: RetiredKey {
+                key_id: old.own_key_id().to_string(),
+                public_key_xy: old.key_pair.public_key_xy,
+                stopped_at: 0,
+            },
+            signed_until,
+        }];
+        let (first, second) = (old.own_key_id(), identity.own_key_id());
+        let ids = |doc: &Value| -> Vec<String> {
+            let methods = doc["verificationMethod"].as_array().unwrap().iter();
+            methods.map(|m| m["id"].as_str().unwrap().to_string()).collect()
+        };
+
+        // A token may still be on its way.
+        let doc = identity.did_document_at(&[], 60);
+        assert_eq!(ids(&doc), [second, first]);
+        let old_doc = old.did_document(&[]);
+        assert_eq!(doc["verificationMethod"][1], old_doc["verificationMethod"][0]);
+        assert_eq!(doc["capabilityInvocation"], json!([second, first]));
+        assert!(identity.verifying_key(first, 60).is_some());
+
+        // Then it only proves the credentials.
+        let doc = identity.did_document_at(&[], DAY);
+        assert_eq!(doc["assertionMethod"], json!([second, first]));
+        assert_eq!(doc["authentication"], json!([second]));
+        assert_eq!(doc["capabilityInvocation"], json!([second]));
+        assert!(identity.verifying_key(first, DAY).is_none());
+        assert!(identity.verifying_key(second, DAY).is_some());
+
+        let doc = identity.did_document_at(&[], signed_until);
+        assert_eq!(ids(&doc), [second]);
+        assert_eq!(doc["assertionMethod"], json!([second]));
+
+        // The lists of revocations that it signed are valid for a day.
+        identity.replaced[0].signed_until = 0;
+        assert_eq!(ids(&identity.did_document_at(&[], DAY - 1)).len(), 2);
+        assert_eq!(ids(&identity.did_document_at(&[], DAY)).len(), 1);
+    }
+
+    const DAY: u64 = 24 * 3600;
 }
