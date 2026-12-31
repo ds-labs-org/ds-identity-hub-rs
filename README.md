@@ -374,6 +374,7 @@ crates/
     tests/
       dcp_tck.rs              real dcp-tck-runtime conformance test
       dcp.tck.properties      TCK config bind-mounted into the container
+      edc.rs                  issuance to and from Eclipse EDC 1.0.0
 ```
 
 ## Building and testing
@@ -384,6 +385,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                                                    # fast, no Docker
 cargo test -p identity-hub-http --test dcp_tck -- --ignored --nocapture   # needs Docker
+cargo test -p identity-hub-http --test edc -- --ignored --nocapture       # needs Docker
 ```
 
 ## Running it
