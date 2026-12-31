@@ -490,11 +490,10 @@ mod purge {
     async fn the_key_of_an_identity_is_changed() {
         let mut hub = hub().await;
         let matrix = hub.did("matrix");
-        let [first, second, third] =
-            ["", "-2", "-3"].map(|n| format!("{matrix}#dsp-key{n}"));
+        let [first, second, third] = ["", "-2", "-3"].map(|n| format!("{matrix}#dsp-key{n}"));
         let path = "/vault/change-key";
         hub.start("/id/matrix").await;
-        assert_eq!(keys(&hub).await, [first.clone()]);
+        assert_eq!(keys(&hub).await, std::slice::from_ref(&first));
 
         for body in [
             json!({}),
@@ -511,9 +510,12 @@ mod purge {
 
         let body = json!({"did": matrix, "compromised": false});
         let (status, answer) = hub.ask(Method::POST, path, body).await;
-        assert_eq!((status, &answer), (StatusCode::OK, &json!({"keyId": second})));
+        assert_eq!(
+            (status, &answer),
+            (StatusCode::OK, &json!({"keyId": second}))
+        );
         // As with the settings, for the next start.
-        assert_eq!(keys(&hub).await, [first.clone()]);
+        assert_eq!(keys(&hub).await, std::slice::from_ref(&first));
         hub.start("/id/matrix").await;
         assert_eq!(keys(&hub).await, [second.clone(), first]);
 
@@ -521,7 +523,10 @@ mod purge {
         let args = ["identity", "change-key", &matrix, "--compromised"];
         let output = hub.place.run(&args, &[]);
         let said = text(&output.stderr);
-        assert!(!output.status.success() && said.contains("admin API"), "{said}");
+        assert!(
+            !output.status.success() && said.contains("admin API"),
+            "{said}"
+        );
         hub.stop();
         let said = hub.run(&args, &[]);
         assert!(said.contains(&third), "{said}");
@@ -529,7 +534,9 @@ mod purge {
         assert_eq!(keys(&hub).await, [third]);
 
         hub.stop();
-        let output = hub.place.run(&["identity", "change-key", &hub.did("matrlx")], &[]);
+        let output = hub
+            .place
+            .run(&["identity", "change-key", &hub.did("matrlx")], &[]);
         assert!(!output.status.success());
         assert!(text(&output.stderr).contains("nothing"));
     }

@@ -820,7 +820,10 @@ async fn a_planned_key_change_keeps_what_was_issued_valid() {
         assert_eq!(signer, changed);
         let replaced = &hub.state.identity.replaced[0];
         let expires = hub.state.issued.lock().unwrap();
-        let expires = expires.get(credential["id"].as_str().unwrap()).unwrap().expires_at;
+        let expires = expires
+            .get(credential["id"].as_str().unwrap())
+            .unwrap()
+            .expires_at;
         assert_eq!(replaced.signed_until, expires);
     }
 
@@ -832,7 +835,12 @@ async fn a_planned_key_change_keeps_what_was_issued_valid() {
     let issued = hub.state.issued.lock().unwrap();
     let newest = issued.all().map(|c| c.expires_at).max().unwrap();
     assert!(hub.state.identity.replaced[0].signed_until <= newest);
-    let by_key = |id: &str| issued.all().filter(|c| c.key_id.as_deref() == Some(id)).count();
+    let by_key = |id: &str| {
+        issued
+            .all()
+            .filter(|c| c.key_id.as_deref() == Some(id))
+            .count()
+    };
     assert_eq!((by_key(&first), by_key(&changed)), (1, 1));
 }
 

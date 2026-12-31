@@ -1276,8 +1276,24 @@ Decisions:
   process (OpenBao Transit, an HSM) would need a signing interface instead
   of `load_or_create`; it is not implemented.
 
-Not covered: key rotation (one key per DID, `#dsp-key`), and several DIDs per
-hub (the vault is ready for it, the HTTP surface isn't).
+### Changing a key
+
+**2026-12-31.** `Vault::change_key` replaces the key of a DID, and the service signs with the new one from its next
+start. The ids are `#dsp-key`, `#dsp-key-2` and so on, and none is used twice.
+
+- **The end of an old key is computed, not chosen.** Each issued credential is recorded with the id of the key that
+  signed it. At startup the hub takes the last expiry for each old key: nobody has to know a date, and a
+  credential issued between the change and the restart counts too. Records of earlier versions have no id: they are the
+  first key's.
+- **An old key proves less and less.** For an hour after the restart it is also in `authentication` and
+  `capabilityInvocation`, for the tokens on their way. Then it is in `assertionMethod` only, for the
+  credentials and, for a day, the lists of revocations.
+- **Only its public part is kept**, so an old key can't be stolen later.
+- **After a theft, all the old keys go**, not only the last one: a thief who had one may have had the others.
+- **A change needs a restart**, like the settings. The hub reads its keys once.
+
+What the TCK and EDC see is the usual `kid` of a DID document. The specification describes the
+planned change only, non-normatively (`credential.issuance.protocol.md`, "Key Rotation and Revocation").
 
 ## Persistent issuer state
 
@@ -1704,9 +1720,7 @@ Simplified or not implemented:
 - **A holder-driven response to a Credential Offer.** `POST /offers`
   acknowledges an offer; nothing follows up with a `CredentialRequestMessage`
   in response.
-- **Key rotation**, described non-normatively by the spec
-  (`credential.issuance.protocol.md`, "Key Rotation and Revocation").
-  Credential revocation is implemented (see "Issuer Admin API").
+- **Changing a key without a restart**, or on a date set in advance (see "Changing a key").
 - **Presentation Exchange `presentationDefinition` support** — genuinely
   rejected with `501 Not Implemented` rather than silently accepted or
   faked (see "What's implemented").

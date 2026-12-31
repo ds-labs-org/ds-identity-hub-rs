@@ -7,10 +7,12 @@
 //! | `identity set NAME` | `PATCH /v1alpha/identities/{name}` |
 //! | `identity remove NAME` | `DELETE /v1alpha/identities/{name}` |
 //! | `identity purge DID` | `POST /v1alpha/vault/purge` |
+//! | `identity change-key DID` | `POST /v1alpha/vault/change-key` |
 //!
 //! They do what the commands do, with `crate::settings`, and like them for the next start. The store of
 //! the settings is opened for each request only, so the command line can have it in between. The vault is
-//! the hub's while it runs: only this API can erase from it then, and only what the hub does not host.
+//! the hub's while it runs: only this API can change a key in it then, or erase what the hub does not
+//! host.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -52,6 +54,10 @@ pub(crate) fn routes(commands: Commands) -> Router {
         .route(
             "/v1alpha/vault/purge",
             axum::routing::post(identities::purge),
+        )
+        .route(
+            "/v1alpha/vault/change-key",
+            axum::routing::post(identities::change_key),
         );
     routes.with_state(Arc::new(commands))
 }
@@ -166,6 +172,7 @@ async fn import(
 
 #[cfg(feature = "multi-did")]
 mod identities {
+    use identity_hub_core::keys::KeyChange;
     use identity_hub_identities::Identity;
 
     use super::*;
@@ -234,5 +241,34 @@ mod identities {
             .await?;
         tracing::info!(did = %purged, "a DID was erased from the vault over the admin API");
         Ok(StatusCode::NO_CONTENT)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ChangeKey {
+        did: String,
+        /// Has to be said: the two do very different things.
+        compromised: bool,
+    }
+
+    pub(super) async fn change_key(
+        State(commands): State<Arc<Commands>>,
+        given: Bytes,
+    ) -> Result<Json<Value>, Failed> {
+        let ChangeKey { did, compromised } = body(&given)?;
+        let change = match compromised {
+            true => KeyChange::Compromised,
+            false => KeyChange::Planned,
+        };
+        let key_id = commands
+            .run(move |commands| {
+                settings::change_key(commands.env(BTreeMap::new()), &did, |_| {
+                    let vault = commands.vault.as_ref();
+                    let vault = vault.ok_or_else(settings::no_vault)?;
+                    settings::new_key(vault.as_ref(), &did, change)
+                })
+            })
+            .await?;
+        tracing::info!(%key_id, ?change, "a key was changed over the admin API, for the next start");
+        Ok(Json(json!({"keyId": key_id})))
     }
 }

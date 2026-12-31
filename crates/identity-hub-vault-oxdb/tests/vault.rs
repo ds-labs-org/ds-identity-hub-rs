@@ -609,10 +609,7 @@ fn several_planned_changes_keep_each_key_and_never_use_an_id_again() {
     assert_eq!(id, Some(format!("{DID}#dsp-key-3")));
     let retired = vault.retired(DID, 1).unwrap();
     let ids: Vec<_> = retired.iter().map(|k| k.key_id.as_str()).collect();
-    assert_eq!(
-        ids,
-        [format!("{DID}#dsp-key"), format!("{DID}#dsp-key-2")]
-    );
+    assert_eq!(ids, [format!("{DID}#dsp-key"), format!("{DID}#dsp-key-2")]);
 
     // After a theft, only the new key counts.
     let id = vault.change_key(DID, KeyChange::Compromised).unwrap();

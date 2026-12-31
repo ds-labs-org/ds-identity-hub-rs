@@ -1077,6 +1077,7 @@ async fn try_deliver_issued_credential(
                 format: definition.format,
                 issued_at: minted.issued_at,
                 expires_at: minted.expires_at,
+                key_id: Some(state.identity.own_key_id().to_string()),
                 status: CredentialRecordStatus::Active,
                 status_list_index: index,
                 delivery_confirmed: false,

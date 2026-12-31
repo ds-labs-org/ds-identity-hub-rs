@@ -34,7 +34,10 @@ const IDENTITIES: &str = "
                                     IDENTITY_HUB_STS_CLIENT_SECRET
        PROGRAM identity remove NAME forget it; the vault keeps its key and credentials
        PROGRAM identity purge DID   erase these from the vault, for good, once no identity
-                                    has the DID";
+                                    has the DID
+       PROGRAM identity change-key DID [--compromised]
+                                    give it a new key. What the old one signed stays valid
+                                    until it expires, unless the key was compromised";
 #[cfg(not(feature = "multi-did"))]
 const IDENTITIES: &str = "";
 
@@ -64,6 +67,20 @@ fn variables() -> anyhow::Result<BTreeMap<String, String>> {
         }
     }
     Ok(variables)
+}
+
+/// The vault, for a command that changes it. `endpoint` does the same while the hub runs.
+#[cfg(feature = "multi-did")]
+fn stopped_vault(files: Option<VaultFiles>, endpoint: &str) -> anyhow::Result<Box<dyn Vault>> {
+    let files = files.ok_or_else(settings::no_vault)?;
+    // To open it would make one.
+    let path = files.path.display();
+    anyhow::ensure!(files.path.exists(), "there is no vault at {path}");
+    open_vault(&files).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}. While the hub runs only its admin API can: POST /v1alpha/vault/{endpoint}"
+        )
+    })
 }
 
 #[cfg(feature = "vault-oxdb")]
@@ -167,18 +184,28 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         #[cfg(feature = "multi-did")]
         ["identity", "purge", did] => {
             settings::purge(variable, did, |files| {
-                let files = files.ok_or_else(settings::no_vault)?;
-                // To open it would make one.
-                let path = files.path.display();
-                anyhow::ensure!(files.path.exists(), "there is no vault at {path}");
-                let vault = open_vault(&files).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e}. While the hub runs only its admin API can: POST /v1alpha/vault/purge"
-                    )
-                })?;
-                settings::forget(vault.as_ref(), did)
+                settings::forget(stopped_vault(files, "purge")?.as_ref(), did)
             })?;
             println!("purged: {did}. Its key and its credentials are gone for good");
+            return Ok(());
+        }
+        #[cfg(feature = "multi-did")]
+        ["identity", "change-key", did] | ["identity", "change-key", did, "--compromised"] => {
+            use identity_hub_core::keys::KeyChange;
+            let (change, then) = match args.len() {
+                3 => (
+                    KeyChange::Planned,
+                    "What the old key signed stays valid until it expires",
+                ),
+                _ => (
+                    KeyChange::Compromised,
+                    "Nothing that the old keys signed is valid any more: issue the credentials again",
+                ),
+            };
+            let key = settings::change_key(variable, did, |files| {
+                settings::new_key(stopped_vault(files, "change-key")?.as_ref(), did, change)
+            })?;
+            println!("new key: {key}. {then}");
             return Ok(());
         }
         _ => anyhow::bail!("{usage}"),

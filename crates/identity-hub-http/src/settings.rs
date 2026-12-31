@@ -234,6 +234,7 @@ fn startup_with(kept: &Values, get: impl Fn(&str) -> Option<String>) -> anyhow::
 /// The identities of the store, each a service of the one process.
 #[cfg(feature = "multi-did")]
 mod identities {
+    use identity_hub_core::keys::KeyChange;
     use identity_hub_core::records::Vault;
     use identity_hub_identities::{SECRET, check_together, list, names, remove, set};
 
@@ -418,18 +419,49 @@ mod identities {
                 return Err(Refused::Conflict(format!("{did} is that of the hub")).into());
             }
         }
+        match forget(vault_files(&kept))? {
+            true => Ok(()),
+            false => Err(nothing_of(did)),
+        }
+    }
+
+    fn vault_files(kept: &Values) -> Option<VaultFiles> {
         let file = |name| kept.get(name).map(Into::into);
         let files = file("IDENTITY_HUB_VAULT_PATH").zip(file("IDENTITY_HUB_VAULT_KEY_FILE"));
-        match forget(files.map(|(path, key_file)| VaultFiles { path, key_file }))? {
-            true => Ok(()),
-            false => Err(Refused::NotFound(format!("the vault has nothing of {did}")).into()),
-        }
+        files.map(|(path, key_file)| VaultFiles { path, key_file })
+    }
+
+    fn nothing_of(did: &str) -> anyhow::Error {
+        Refused::NotFound(format!("the vault has nothing of {did}")).into()
+    }
+
+    /// Gives `did` a new key for the next start, with `change`, which is given where the vault is.
+    /// Returns the id of the key.
+    pub fn change_key(
+        env: impl Fn(&str) -> Option<String>,
+        did: &str,
+        change: impl FnOnce(Option<VaultFiles>) -> anyhow::Result<Option<String>>,
+    ) -> anyhow::Result<String> {
+        anyhow::ensure!(did.starts_with("did:"), "{did:?} is not a DID");
+        let kept = Settings::from_env(&env)?.read()?;
+        change(vault_files(&kept))?.ok_or_else(|| nothing_of(did))
+    }
+
+    /// What [`change_key`] takes to change the key of `did` in `vault`.
+    pub(crate) fn new_key(
+        vault: &dyn Vault,
+        did: &str,
+        change: KeyChange,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(vault
+            .change_key(did, change)
+            .map_err(|e| Refused::Storage(e.to_string()))?)
     }
 }
 #[cfg(feature = "multi-did")]
-pub(crate) use identities::{change_identity, forget, no_vault};
+pub(crate) use identities::{change_identity, forget, new_key, no_vault};
 #[cfg(feature = "multi-did")]
-pub use identities::{purge, remove_identity, set_identity};
+pub use identities::{change_key, purge, remove_identity, set_identity};
 
 /// The Cargo feature `name` belongs to, if this build is without it.
 fn missing_feature(name: &str) -> Option<&'static str> {

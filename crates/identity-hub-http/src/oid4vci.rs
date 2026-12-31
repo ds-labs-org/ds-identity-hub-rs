@@ -844,6 +844,7 @@ fn record_and_mint(
         format: definition.format,
         issued_at: minted.issued_at,
         expires_at: minted.expires_at,
+        key_id: Some(state.identity.own_key_id().to_string()),
         status: CredentialRecordStatus::Active,
         status_list_index: index,
         // It is the answer to the holder's own request.

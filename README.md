@@ -204,6 +204,18 @@ signed can't be verified any more, and the same DID set again has a new key. It 
 the DID of an identity: remove that first. Stop the hub, whose vault it is, or use the
 admin API. **The backups of the vault still have them.**
 
+`identity change-key <DID>` gives a DID a new key, `#dsp-key-2` and so on, for the next start:
+
+- **Planned**, the default: what the old key signed stays valid. Its public part is in the DID document until the last
+  credential that it signed has expired, and at least a day after that start. Its private part is erased at once.
+- **`--compromised`**, when somebody else may have the key: at the next start no old key is in the DID document, so
+  **nothing that they signed is valid any more**. If it is the issuer's, issue all its credentials again. If it is a
+  holder's, nothing else has to change: its credentials name the DID, not the key. Restart at once, as the hub
+  uses the old key until then.
+
+Whoever reads the DID may have kept its document for a while: that is up to them. After a change, an
+earlier version of the hub can't use the vault: it would publish the new key under the name of the first one.
+
 An issuer that was alone in its hub keeps its DID with `didPath=/issuer-service`, but
 its endpoints move under its `endpointPath`: the revocation lists of the credentials it
 issued before are no longer where these say. Wait until they have expired.
@@ -227,6 +239,7 @@ there:
 | `config import` | `PATCH /settings` | `{name: value}`, where `null` removes; `200 {"kept": [name], "removed": [name]}` |
 | `identity set NAME` | `PATCH /identities/{name}` | `{field: value}`, where `null` is the default and `stsClientSecret` the secret; `200` + the identity and its `did` |
 | `identity remove NAME` | `DELETE /identities/{name}` | `200 {"name", "did"}`; `404` |
+| `identity change-key DID` | `POST /vault/change-key` | `{"did": DID, "compromised": true or false}`; `200 {"keyId"}`; `404` if the vault has no key of it |
 | `identity purge DID` | `POST /vault/purge` | `{"did": DID}`; `204`; `404` if the vault has nothing of it; `409` while an identity has it, or the hub hosts it |
 
 The names are those of "Settings", and the fields those of "Several identities in one

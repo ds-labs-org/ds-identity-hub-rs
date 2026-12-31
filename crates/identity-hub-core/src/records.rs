@@ -4,7 +4,7 @@
 //! knows nothing of what they say. The service reads them all once, at startup,
 //! and works in memory from then on: it saves each change before it counts.
 
-use crate::keys::{EphemeralKeys, KeyStore};
+use crate::keys::{EphemeralKeys, KeyChange, KeyStore};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -80,6 +80,13 @@ pub trait Vault: KeyStore {
     /// Erases the key and the records of `did`, for good. `false` if there was nothing. Not for a
     /// service that runs: it would go on with what it read, and write among nothing.
     fn forget(&self, did: &str) -> Result<bool, StoreError>;
+
+    /// Gives `did` a new key, and returns its id once it is durable, or `None` if it has no key to
+    /// change. Its private key is erased. A service that runs goes on with the key that it read, until
+    /// its next start.
+    fn change_key(&self, _did: &str, _change: KeyChange) -> Result<Option<String>, StoreError> {
+        Ok(None)
+    }
 }
 
 impl Vault for EphemeralKeys {

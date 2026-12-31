@@ -19,10 +19,12 @@
 //! fails presentation-flow tests even when every signature is otherwise
 //! valid. `did_document` below builds the full shape by hand instead.
 
-use dcp_core::DcpKeyPair;
+use dcp_core::{DcpKeyPair, now_secs};
+use p256::EncodedPoint;
+use p256::ecdsa::VerifyingKey;
 use serde_json::{Value, json};
 
-use crate::keys::{EphemeralKeys, KeyStore, KeyStoreError};
+use crate::keys::{EphemeralKeys, KeyStore, KeyStoreError, RetiredKey};
 
 /// `@context` entries a DID document needs: the plain DID Core context plus
 /// the DCP JSON-LD context (the same combination the spec's own examples
@@ -45,6 +47,32 @@ pub struct ServiceIdentity {
     /// or `"id/issuer"` for `did:web:<host>:id:issuer`. Empty for
     /// `did:web:<host>`, at `GET /.well-known/did.json`.
     pub did_path: String,
+    /// The keys that signed before this one.
+    pub replaced: Vec<ReplacedKey>,
+}
+
+/// A replaced key, which stays in the DID document as long as something that it signed may be read.
+#[derive(Debug, Clone)]
+pub struct ReplacedKey {
+    pub key: RetiredKey,
+    /// When the last credential that it signed expires; 0 if it signed none.
+    pub signed_until: u64,
+}
+
+/// How long the last tokens and presentations of a replaced key may be on their way: they last 5
+/// minutes, plus the difference between two clocks.
+const TOKENS_SECS: u64 = 3600;
+/// How long the last lists of revocations that it signed are valid.
+const LISTS_SECS: u64 = 24 * 3600;
+
+impl ReplacedKey {
+    fn is_published(&self, now: u64) -> bool {
+        now < self.signed_until.max(self.key.stopped_at + LISTS_SECS)
+    }
+
+    fn may_have_tokens(&self, now: u64) -> bool {
+        now < self.key.stopped_at + TOKENS_SECS
+    }
 }
 
 /// `did:web:<host, ':' percent-encoded>:<path, ':' for '/'>`.
@@ -75,6 +103,7 @@ impl ServiceIdentity {
         Ok(Self {
             key_pair: keys.load_or_create(&did_web(did_host, &did_path))?,
             did_path,
+            replaced: Vec::new(),
         })
     }
 
@@ -94,6 +123,17 @@ impl ServiceIdentity {
         &self.key_pair.own_key_id
     }
 
+    /// The key `key_id`, if a token that it signed for this identity may still be used at `now`.
+    pub fn verifying_key(&self, key_id: &str, now: u64) -> Option<VerifyingKey> {
+        if key_id == self.own_key_id() {
+            return Some(*self.key_pair.signing_key().verifying_key());
+        }
+        let mut replaced = self.replaced.iter().filter(|k| k.may_have_tokens(now));
+        let (x, y) = &replaced.find(|k| k.key.key_id == key_id)?.key.public_key_xy;
+        let point = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
+        VerifyingKey::from_encoded_point(&point).ok()
+    }
+
     /// Builds this identity's DID document, including the
     /// `authentication`/`assertionMethod`/`capabilityInvocation`
     /// verification-relationship arrays the real DCP spec (and the real TCK)
@@ -103,24 +143,35 @@ impl ServiceIdentity {
     /// STS-counterparty identity that nobody ever looks up services on
     /// passes an empty slice.
     pub fn did_document(&self, services: &[(&str, &str)]) -> Value {
-        let key_id = self.own_key_id();
+        self.did_document_at(services, now_secs())
+    }
+
+    fn did_document_at(&self, services: &[(&str, &str)], now: u64) -> Value {
+        let own = (self.own_key_id(), &self.key_pair.public_key_xy);
+        let published = self.replaced.iter().filter(|k| k.is_published(now));
+        let published = published.map(|k| (k.key.key_id.as_str(), &k.key.public_key_xy));
+        let keys: Vec<_> = std::iter::once(own).chain(published).collect();
+        let proves: Vec<_> = keys.iter().map(|(id, _)| *id).collect();
+        let recent = self.replaced.iter().filter(|k| k.may_have_tokens(now));
+        let recent = recent.map(|k| k.key.key_id.as_str());
+        let acts: Vec<_> = std::iter::once(own.0).chain(recent).collect();
         json!({
             "@context": DID_CONTEXT,
             "id": self.own_did(),
-            "verificationMethod": [{
-                "id": key_id,
+            "verificationMethod": keys.iter().map(|(id, (x, y))| json!({
+                "id": id,
                 "type": "JsonWebKey2020",
                 "controller": self.own_did(),
                 "publicKeyJwk": {
                     "kty": "EC",
                     "crv": "P-256",
-                    "x": dcp_core::b64_encode(self.key_pair.public_key_xy.0),
-                    "y": dcp_core::b64_encode(self.key_pair.public_key_xy.1),
+                    "x": dcp_core::b64_encode(x),
+                    "y": dcp_core::b64_encode(y),
                 }
-            }],
-            "authentication": [key_id],
-            "assertionMethod": [key_id],
-            "capabilityInvocation": [key_id],
+            })).collect::<Vec<_>>(),
+            "authentication": acts,
+            "assertionMethod": proves,
+            "capabilityInvocation": acts,
             "service": services.iter().map(|(ty, endpoint)| json!({
                 "id": format!("{}#{ty}", self.own_did()),
                 "type": ty,
@@ -181,14 +232,19 @@ mod tests {
         let (first, second) = (old.own_key_id(), identity.own_key_id());
         let ids = |doc: &Value| -> Vec<String> {
             let methods = doc["verificationMethod"].as_array().unwrap().iter();
-            methods.map(|m| m["id"].as_str().unwrap().to_string()).collect()
+            methods
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect()
         };
 
         // A token may still be on its way.
         let doc = identity.did_document_at(&[], 60);
         assert_eq!(ids(&doc), [second, first]);
         let old_doc = old.did_document(&[]);
-        assert_eq!(doc["verificationMethod"][1], old_doc["verificationMethod"][0]);
+        assert_eq!(
+            doc["verificationMethod"][1],
+            old_doc["verificationMethod"][0]
+        );
         assert_eq!(doc["capabilityInvocation"], json!([second, first]));
         assert!(identity.verifying_key(first, 60).is_some());
 

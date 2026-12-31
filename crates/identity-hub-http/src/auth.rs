@@ -287,12 +287,11 @@ pub fn verify_nested_access_token(
             nested_iss.to_string(),
         ));
     }
-    if kid != authority.own_key_id() {
-        return Err(AuthError::InvalidNestedToken(format!(
+    let issuer_key = authority.verifying_key(kid, now_secs()).ok_or_else(|| {
+        AuthError::InvalidNestedToken(format!(
             "nested token kid '{kid}' is not the key of '{nested_iss}'"
-        )));
-    }
-    let issuer_key = *authority.key_pair.signing_key().verifying_key();
+        ))
+    })?;
     verify_jws_signature(nested_token, &issuer_key).map_err(AuthError::InvalidNestedToken)?;
 
     let exp = payload.get("exp").and_then(Value::as_u64).unwrap_or(0);

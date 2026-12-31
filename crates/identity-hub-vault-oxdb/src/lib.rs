@@ -8,10 +8,13 @@
 //! | Subject | Predicate | Object |
 //! |---|---|---|
 //! | the DID | `urn:identity-hub:key:p256` | its private key |
+//! | the DID | `urn:identity-hub:key:number` | which of its keys that is; the first if there is none |
+//! | `urn:identity-hub:key:<number>` | `urn:identity-hub:key:public` | what is left of a replaced key |
+//! | the same | `urn:identity-hub:key:stopped` | when it stopped signing, in Unix seconds |
 //! | `urn:identity-hub:record:<table>:<number>` | `urn:identity-hub:record:<table>:id` | the id of a record |
 //! | the same | `urn:identity-hub:record:<table>:value` | the record |
 //!
-//! Keys and records are `xsd:base64Binary`. `contreforts-oxdb-convert` writes
+//! Keys and records are `xsd:base64Binary`, the numbers `xsd:integer`. `contreforts-oxdb-convert` writes
 //! this layout too, from the vaults of earlier versions: change both together.
 //!
 //! ## What it protects
@@ -39,11 +42,17 @@ use contreforts_oxdb::model::{
 };
 use contreforts_oxdb::{StorageError, Store, Transaction, VaultKey, VaultPolicy};
 use dcp_core::DcpKeyPair;
-use identity_hub_core::keys::{KeyStore, KeyStoreError, key_pair_from_secret};
+use identity_hub_core::keys::{
+    KeyChange, KeyStore, KeyStoreError, RetiredKey, key_id, key_pair_from_secret,
+};
 use identity_hub_core::records::{Change, RecordStore, StoreError, Table, Vault};
 use zeroize::Zeroizing;
 
 const P256: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("urn:identity-hub:key:p256");
+const NUMBER: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("urn:identity-hub:key:number");
+const PUBLIC: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("urn:identity-hub:key:public");
+const STOPPED: NamedNodeRef<'_> = NamedNodeRef::new_unchecked("urn:identity-hub:key:stopped");
+const KEY: &str = "urn:identity-hub:key:";
 const RECORD: &str = "urn:identity-hub:record:";
 
 /// A [`Vault`] in an encrypted directory. Only one process can have it
@@ -83,6 +92,41 @@ impl OxdbVault {
             create: Mutex::new(()),
         })
     }
+
+    /// The object of `predicate` for `subject`, in the graph of `did`.
+    fn object(
+        &self,
+        did: &NamedNode,
+        subject: &NamedNode,
+        predicate: NamedNodeRef<'_>,
+    ) -> Result<Option<Term>, StorageError> {
+        let (subject, graph) = (subject.into(), did.into());
+        let mut quads =
+            self.store
+                .quads_for_pattern(Some(subject), Some(predicate), None, Some(graph));
+        Ok(quads.next().transpose()?.map(|quad| quad.object))
+    }
+
+    /// Which key `did` has.
+    fn number(&self, did: &NamedNode) -> Result<u64, String> {
+        match self.object(did, did, NUMBER).map_err(|e| e.to_string())? {
+            None => Ok(1),
+            Some(number) => integer(&number).ok_or_else(|| "unknown record format".to_string()),
+        }
+    }
+
+    /// The key of `did`, with its number.
+    fn key_pair(&self, did: &NamedNode) -> Result<Option<(u64, DcpKeyPair)>, String> {
+        let Some(key) = self.object(did, did, P256).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let secret = bytes(&key).map(Zeroizing::new);
+        let secret = secret.as_ref().and_then(|s| s.as_slice().try_into().ok());
+        let secret = secret.ok_or("unknown record format")?;
+        let number = self.number(did)?;
+        let key_pair = key_pair_from_secret(did.as_str(), number, secret);
+        Ok(Some((number, key_pair.map_err(|e| e.to_string())?)))
+    }
 }
 
 impl KeyStore for OxdbVault {
@@ -93,17 +137,8 @@ impl KeyStore for OxdbVault {
             .create
             .lock()
             .map_err(|_| KeyStoreError("a thread panicked while creating a key".into()))?;
-        let mut keys = self.store.quads_for_pattern(
-            Some((&node).into()),
-            Some(P256),
-            None,
-            Some((&node).into()),
-        );
-        if let Some(key) = keys.next() {
-            let secret = bytes(&key.map_err(|e| error(&e))?.object).map(Zeroizing::new);
-            let secret = secret.as_ref().and_then(|s| s.as_slice().try_into().ok());
-            let secret = secret.ok_or_else(|| error(&"unknown record format"))?;
-            return key_pair_from_secret(did, secret);
+        if let Some((_, key_pair)) = self.key_pair(&node).map_err(|e| error(&e))? {
+            return Ok(key_pair);
         }
         // It may be there: another key would silently be another identity.
         if let Some(file) = self.store.stats().rejected_log {
@@ -122,6 +157,42 @@ impl KeyStore for OxdbVault {
             .and_then(|()| self.store.optimize())
             .map_err(|e| error(&e))?;
         Ok(key_pair)
+    }
+
+    fn retired(&self, did: &str, now: u64) -> Result<Vec<RetiredKey>, KeyStoreError> {
+        let error = |e: &dyn std::fmt::Display| KeyStoreError(format!("old keys of {did}: {e}"));
+        let node = NamedNode::new(did).map_err(|e| error(&e))?;
+        let _create = self.create.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = Vec::new();
+        for number in 1..self.number(&node).map_err(|e| error(&e))? {
+            let subject = retired(number);
+            let object = |predicate| self.object(&node, &subject, predicate);
+            // Of a key that was compromised, nothing is left.
+            let Some(public) = object(PUBLIC).map_err(|e| error(&e))? else {
+                continue;
+            };
+            let public = bytes(&public).and_then(|public| {
+                let (x, y) = public.split_at_checked(32)?;
+                Some((x.try_into().ok()?, y.try_into().ok()?))
+            });
+            let public_key_xy = public.ok_or_else(|| error(&"unknown record format"))?;
+            let stopped_at = match object(STOPPED).map_err(|e| error(&e))? {
+                Some(at) => integer(&at).ok_or_else(|| error(&"unknown record format"))?,
+                None => {
+                    let at = Literal::from(now);
+                    self.store
+                        .insert(&Quad::new(subject, STOPPED, at, node.clone()))
+                        .map_err(|e| error(&e))?;
+                    now
+                }
+            };
+            keys.push(RetiredKey {
+                key_id: key_id(did, number),
+                public_key_xy,
+                stopped_at,
+            });
+        }
+        Ok(keys)
     }
 }
 
@@ -167,6 +238,53 @@ impl Vault for OxdbVault {
             .and_then(|()| self.store.optimize())
             .map_err(|e| error(&e))?;
         Ok(true)
+    }
+
+    fn change_key(&self, did: &str, change: KeyChange) -> Result<Option<String>, StoreError> {
+        let error = |e: &dyn std::fmt::Display| StoreError(format!("key of {did}: {e}"));
+        let node = NamedNode::new(did).map_err(|e| error(&e))?;
+        let _create = self.create.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((number, old)) = self.key_pair(&node).map_err(|e| error(&e))? else {
+            return Ok(None);
+        };
+        let next = number + 1;
+        let new = DcpKeyPair::generate(did.to_string());
+        // All of it or nothing: a DID with no key, or with two, would be lost.
+        let changed = || -> Result<(), StorageError> {
+            let mut transaction = self.store.start_transaction()?;
+            let graph = GraphNameRef::from(&node);
+            let mut replaced = vec![
+                (node.clone(), P256.into_owned()),
+                (node.clone(), NUMBER.into_owned()),
+            ];
+            if change == KeyChange::Compromised {
+                for number in 1..number {
+                    replaced.push((retired(number), PUBLIC.into_owned()));
+                    replaced.push((retired(number), STOPPED.into_owned()));
+                }
+            }
+            for (subject, predicate) in &replaced {
+                let (subject, predicate) = (subject.into(), predicate.into());
+                let quads = transaction
+                    .quads_for_pattern(Some(subject), Some(predicate), None, Some(graph))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                quads.iter().try_for_each(|quad| transaction.remove(quad))?;
+            }
+            if change == KeyChange::Planned {
+                let (x, y) = &old.public_key_xy;
+                let public = literal(&[x.as_slice(), y].concat());
+                transaction.insert(&Quad::new(retired(number), PUBLIC, public, node.clone()))?;
+            }
+            let secret = literal(&new.signing_key_bytes);
+            transaction.insert(&Quad::new(node.clone(), P256, secret, node.clone()))?;
+            let next = Literal::from(next);
+            transaction.insert(&Quad::new(node.clone(), NUMBER, next, node.clone()))?;
+            transaction.commit()?;
+            // Out of the files too, which would keep the old private key for a day.
+            self.store.optimize()
+        };
+        changed().map_err(|e| error(&e))?;
+        Ok(Some(key_id(did, next)))
     }
 }
 
@@ -306,6 +424,18 @@ impl RecordStore for OxdbRecords {
             .map_err(|e| StoreError(e.to_string()))?;
         rows.failed = false;
         Ok(())
+    }
+}
+
+/// The subject of what is left of a replaced key.
+fn retired(number: u64) -> NamedNode {
+    NamedNode::new_unchecked(format!("{KEY}{number}"))
+}
+
+fn integer(term: &Term) -> Option<u64> {
+    match term {
+        Term::Literal(l) if l.datatype() == xsd::INTEGER => l.value().parse().ok(),
+        _ => None,
     }
 }
 
