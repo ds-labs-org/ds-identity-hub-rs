@@ -50,7 +50,7 @@ async fn it_starts_with_the_settings_that_were_imported() {
             ("IDENTITY_HUB_ISSUER_CONFIG", &file),
             ("IDENTITY_HUB_TRUSTED_ISSUER_DID", "did:web:typo"),
             ("IDENTITY_HUB_HOLDER_APPROVAL", ""),
-            ("RUST_LOG", "trace"),
+            ("RUST_LOG", "trace,shacl_rust::core::path=trace"),
         ],
     );
     let (said, warned) = (text(&imported.stdout), text(&imported.stderr));
@@ -147,4 +147,42 @@ fn it_does_not_start_on_settings_it_would_ignore() {
     for args in [&["credential-service"][..], &["--bind", "127.0.0.1:0"]] {
         assert!(refused(args, &[]).contains("IDENTITY_HUB_MODE"));
     }
+}
+
+#[cfg(feature = "multi-did")]
+#[tokio::test]
+async fn it_hosts_the_identities_that_were_set() {
+    let place = Place::new();
+    let port = free_port().await;
+    let bind = format!("127.0.0.1:{port}");
+    place.import(&[
+        ("IDENTITY_HUB_BIND", &bind),
+        ("IDENTITY_HUB_DID_HOST", &bind),
+    ]);
+    for (name, role) in [
+        ("issuer", "issuer-service"),
+        ("matrix", "credential-service"),
+    ] {
+        let role = format!("role={role}");
+        let secret = format!("{name}-{SECRET}");
+        let set = place.run(
+            &["identity", "set", name, &role],
+            &[
+                ("IDENTITY_HUB_STS_CLIENT_SECRET", &secret),
+                ("RUST_LOG", "trace,shacl_rust::core::path=trace"),
+            ],
+        );
+        let said = [text(&set.stdout), text(&set.stderr)].concat();
+        assert!(set.status.success(), "{said}");
+        assert!(said.contains(&format!("didPath=/id/{name}")), "{said}");
+        assert!(!said.contains(SECRET), "{said}");
+    }
+    assert!(!on_disk(&place.0.path().join("config"), SECRET));
+    let _hub = place
+        .start(&format!("http://{bind}/id/matrix/did.json"))
+        .await;
+    let did = reqwest::get(format!("http://{bind}/id/issuer/did.json")).await;
+    let did: serde_json::Value = did.unwrap().json().await.unwrap();
+    let expected = format!("did:web:127.0.0.1%3A{port}:id:issuer");
+    assert_eq!(did["id"], expected);
 }

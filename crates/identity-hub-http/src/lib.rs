@@ -4,6 +4,7 @@
 
 mod admin;
 pub mod auth;
+pub mod cli;
 pub mod config;
 mod handlers;
 pub mod issuer;
@@ -40,6 +41,22 @@ pub fn build_with_vault(
     vault: &dyn Vault,
 ) -> Result<(Arc<AppState>, Router), VaultError> {
     Ok(with_router(AppState::with_vault(config, vault)?))
+}
+
+/// [`build_with_vault`] for services that share a listener: one router for all. Each needs its own
+/// `Config::did_path` and `Config::endpoint_path`.
+pub fn build_together(
+    services: Vec<Config>,
+    vault: &dyn Vault,
+) -> Result<(Vec<Arc<AppState>>, Router), VaultError> {
+    let mut states = Vec::new();
+    let mut routers = Router::new();
+    for config in services {
+        let (state, router) = build_with_vault(config, vault)?;
+        states.push(state);
+        routers = routers.merge(router);
+    }
+    Ok((states, routers))
 }
 
 fn with_router(state: AppState) -> (Arc<AppState>, Router) {

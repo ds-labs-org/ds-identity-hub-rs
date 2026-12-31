@@ -43,10 +43,10 @@ use crate::validation::{
     validate_offer_credentials, validate_status, verify_credential_proofs,
 };
 
+/// The endpoints of one service, under `Config::endpoint_path`, and its DID document. The routers of
+/// several can be merged.
 pub fn router(state: Arc<AppState>) -> Router {
-    let mut router = Router::new()
-        .route("/{segment}/did.json", get(did_document))
-        .route("/sts/token", post(sts_token));
+    let mut router = Router::new().route("/sts/token", post(sts_token));
 
     router = match state.mode() {
         Mode::CredentialService => router
@@ -75,7 +75,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         router = router.merge(crate::oid4vci::routes(&state.config));
     }
 
-    router.with_state(state)
+    if !state.config.endpoint_path.is_empty() {
+        router = Router::new().nest(&state.config.endpoint_path, router);
+    }
+    #[cfg(feature = "oid4vci")]
+    {
+        router = router.merge(crate::oid4vci::well_known_routes(&state.config));
+    }
+    router
+        .route(&state.identity.did_document_path(), get(did_document))
+        .with_state(state)
 }
 
 fn bearer_header(headers: &HeaderMap) -> Option<&str> {
@@ -115,22 +124,19 @@ fn validation_error_response(err: ValidationError) -> Response {
 
 // ---- DID hosting ----
 
-/// `GET /<segment>/did.json` - resolvable per the `did:web` method for
+/// `GET /<did path>/did.json` - resolvable per the `did:web` method for
 /// this process's own identity (`did.holder`/`did.issuer`).
-async fn did_document(State(state): State<Arc<AppState>>, Path(segment): Path<String>) -> Response {
-    if segment == state.identity.did_path_segment {
-        let service_type = match state.mode() {
-            Mode::CredentialService => "CredentialService",
-            Mode::IssuerService => "IssuerService",
-        };
-        let base_url = state.base_url();
-        let doc = state
+async fn did_document(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let service_type = match state.mode() {
+        Mode::CredentialService => "CredentialService",
+        Mode::IssuerService => "IssuerService",
+    };
+    let base_url = state.base_url();
+    Json(
+        state
             .identity
-            .did_document(&[(service_type, base_url.as_str())]);
-        Json(doc).into_response()
-    } else {
-        StatusCode::NOT_FOUND.into_response()
-    }
+            .did_document(&[(service_type, base_url.as_str())]),
+    )
 }
 
 // ---- Secure Token Service ----
@@ -790,7 +796,7 @@ async fn credential_request(
     let mut response = StatusCode::CREATED.into_response();
     response.headers_mut().insert(
         header::LOCATION,
-        format!("/requests/{process_id}")
+        format!("{}/requests/{process_id}", state.config.endpoint_path)
             .parse()
             .expect("request id is a valid header value"),
     );

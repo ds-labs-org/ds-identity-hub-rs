@@ -74,6 +74,13 @@ pub struct Config {
     /// `tests/dcp_tck.rs`). Deliberately independent from `bind_addr`'s own
     /// host part, which is usually `0.0.0.0`.
     pub did_host: String,
+    /// The path of this service's DID under `did_host`, without a `/` at its ends:
+    /// [`Mode::did_path_segment`], unless this process hosts several identities (the
+    /// `multi-did` feature).
+    pub did_path: String,
+    /// What comes before the path of each endpoint, such as `/dcp/issuer`. Empty unless this
+    /// process hosts several identities.
+    pub endpoint_path: String,
     /// Hardcoded Secure Token Service client credentials - see
     /// `identity_hub_core::sts`'s module doc for why one hardcoded pair is
     /// sufficient for this bootstrap's scope.
@@ -204,7 +211,9 @@ pub struct Config {
 /// What the hub starts with: the settings, checked.
 #[derive(Debug)]
 pub struct Startup {
-    pub config: Config,
+    /// The services, which share a listener and the vault: one, or one for each identity (the
+    /// `multi-did` feature).
+    pub services: Vec<Config>,
     pub vault: Option<VaultFiles>,
 }
 
@@ -329,6 +338,9 @@ impl Startup {
             mode,
             bind_addr,
             did_host: get("DID_HOST").unwrap_or_else(|| format!("localhost:{}", bind_addr.port())),
+            // Not settings of the hub: an identity has them.
+            did_path: get("DID_PATH").unwrap_or_else(|| mode.did_path_segment().to_string()),
+            endpoint_path: get("ENDPOINT_PATH").unwrap_or_default(),
             sts_client_id: get("STS_CLIENT_ID").unwrap_or_else(|| "tck-client".to_string()),
             sts_client_secret,
             scope_pattern,
@@ -361,7 +373,10 @@ impl Startup {
             issuer,
             credential_retention_secs: retention_days.saturating_mul(SECS_PER_DAY),
         };
-        Ok(Self { config, vault })
+        Ok(Self {
+            services: vec![config],
+            vault,
+        })
     }
 }
 
@@ -409,7 +424,12 @@ impl Config {
     /// `serviceEndpoint` advertised in its DID document's
     /// `CredentialService`/`IssuerService` entry.
     pub fn base_url(&self) -> String {
-        format!("{}://{}", self.scheme(), self.did_host)
+        format!(
+            "{}://{}{}",
+            self.scheme(),
+            self.did_host,
+            self.endpoint_path
+        )
     }
 
     pub fn for_test(mode: Mode, bind_addr: SocketAddr, did_host: impl Into<String>) -> Self {
@@ -417,6 +437,8 @@ impl Config {
             mode,
             bind_addr,
             did_host: did_host.into(),
+            did_path: mode.did_path_segment().to_string(),
+            endpoint_path: String::new(),
             sts_client_id: "tck-client".to_string(),
             sts_client_secret: "tck-secret".to_string(),
             scope_pattern: DEFAULT_SCOPE_PATTERN.to_string(),

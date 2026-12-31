@@ -39,37 +39,47 @@ const DID_CONTEXT: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ServiceIdentity {
     pub key_pair: DcpKeyPair,
-    /// The path segment(s) this identity's DID document is served under,
-    /// e.g. `"credential-service"` for `did:web:<host>:credential-service`,
-    /// resolved (per the did:web method) at `GET /credential-service/did.json`.
-    pub did_path_segment: String,
+    /// The path this identity's DID document is served under, e.g.
+    /// `"credential-service"` for `did:web:<host>:credential-service`,
+    /// resolved (per the did:web method) at `GET /credential-service/did.json`,
+    /// or `"id/issuer"` for `did:web:<host>:id:issuer`. Empty for
+    /// `did:web:<host>`, at `GET /.well-known/did.json`.
+    pub did_path: String,
 }
 
 impl ServiceIdentity {
     /// An identity with a freshly generated key that is never stored, for
     /// tests and throwaway instances. What it signs stops verifying once
     /// this process is gone; see [`with_keys`](Self::with_keys).
-    pub fn new(did_host: &str, did_path_segment: impl Into<String>) -> Self {
-        Self::with_keys(did_host, did_path_segment, &EphemeralKeys)
-            .expect("ephemeral keys never fail")
+    pub fn new(did_host: &str, did_path: impl Into<String>) -> Self {
+        Self::with_keys(did_host, did_path, &EphemeralKeys).expect("ephemeral keys never fail")
     }
 
-    /// The identity `did:web:<did_host, ':' percent-encoded>:<did_path_segment>`,
+    /// The identity `did:web:<did_host, ':' percent-encoded>:<did_path, ':' for '/'>`,
     /// signing with the key `keys` holds for that DID.
     pub fn with_keys(
         did_host: &str,
-        did_path_segment: impl Into<String>,
+        did_path: impl Into<String>,
         keys: &dyn KeyStore,
     ) -> Result<Self, KeyStoreError> {
-        let did_path_segment = did_path_segment.into();
-        let own_did = format!(
-            "did:web:{}:{did_path_segment}",
-            did_host.replace(':', "%3A")
-        );
+        let did_path = did_path.into();
+        let mut own_did = format!("did:web:{}", did_host.replace(':', "%3A"));
+        for segment in did_path.split('/').filter(|s| !s.is_empty()) {
+            own_did.push(':');
+            own_did.push_str(segment);
+        }
         Ok(Self {
             key_pair: keys.load_or_create(&own_did)?,
-            did_path_segment,
+            did_path,
         })
+    }
+
+    /// The path of the DID document, per the did:web method.
+    pub fn did_document_path(&self) -> String {
+        match self.did_path.as_str() {
+            "" => "/.well-known/did.json".to_string(),
+            path => format!("/{path}/did.json"),
+        }
     }
 
     pub fn own_did(&self) -> &str {
@@ -119,6 +129,20 @@ impl ServiceIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_did_and_its_document_are_at_the_same_path() {
+        for (path, did, document) in [
+            ("", "did:web:h%3A1", "http://h:1/.well-known/did.json"),
+            ("a", "did:web:h%3A1:a", "http://h:1/a/did.json"),
+            ("id/a", "did:web:h%3A1:id:a", "http://h:1/id/a/did.json"),
+        ] {
+            let identity = ServiceIdentity::new("h:1", path);
+            assert_eq!(identity.own_did(), did);
+            assert_eq!(dcp_core::did_web_to_url(did, true).unwrap(), document);
+            assert!(document.ends_with(&identity.did_document_path()));
+        }
+    }
 
     #[test]
     fn did_document_carries_verification_relationships() {

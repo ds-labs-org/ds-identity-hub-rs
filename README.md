@@ -157,6 +157,49 @@ simplified, or out of scope, and for a real, date-stamped conformance run
 against the official
 [Eclipse Dataspace TCK for DCP](https://github.com/eclipse-dataspacetck/dcp-tck).
 
+### Several identities in one process
+
+Behind the `multi-did` Cargo feature, off by default
+(`cargo build --features identity-hub-http/multi-did`). One process then
+hosts an issuer and any number of holders, under one domain. They share the
+listener and the vault. Each has its own DID, key, token service, client secret
+and credentials. Their names and paths are kept with the settings:
+
+```sh
+export CONFIG_STORE_PATH=… CONFIG_STORE_KEY_FILE=…   # see "Settings"
+# What applies to all. No IDENTITY_HUB_MODE.
+IDENTITY_HUB_DID_HOST=participant.example IDENTITY_HUB_INSECURE_HTTP=false \
+IDENTITY_HUB_TRUSTED_ISSUER_DIDS=did:web:participant.example:id:issuer \
+  identity-hub config import
+# Each identity. The variable is its client secret, which is never an argument.
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set issuer role=issuer-service
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set matrix role=credential-service
+IDENTITY_HUB_STS_CLIENT_SECRET=… identity-hub identity set participant role=credential-service didPath=/
+identity-hub
+```
+
+| Identity | DID | DID document | Endpoints |
+| --- | --- | --- | --- |
+| `matrix` | `did:web:participant.example:id:matrix` | `/id/matrix/did.json` | `/dcp/matrix/…` |
+| `participant`, `didPath=/` | `did:web:participant.example` | `/.well-known/did.json` | `/dcp/participant/…` |
+
+| Field | Default | What it is |
+| --- | --- | --- |
+| `role` | required | `credential-service`, or `issuer-service` (one at most) |
+| `didPath` | `/id/<name>` | the path of the DID, `/` for the domain itself. It can't be changed: that would be another DID |
+| `endpointPath` | `/dcp/<name>` | what comes before each endpoint, `sts/token` included |
+| `stsClientId` | the name | the client of its token service |
+| `trustedIssuerDids` | the setting for all | whose credentials it accepts |
+| `knownHolderPids` | any | see the setting of that name |
+
+The changes apply at the next start. `identity remove` forgets an identity but
+the vault keeps its key, so the same DID set again has the same key. With
+OID4VCI, the metadata of an issuer at `/dcp/issuer` is at
+`/.well-known/openid-credential-issuer/dcp/issuer` and
+`/.well-known/oauth-authorization-server/dcp/issuer`, as those specifications
+say. `<endpointPath>/sts/token` is for the identity's own component: don't
+route it from outside.
+
 ## Issuer Admin API (issuer-service mode)
 
 An operator API over the Issuer Service's credential catalog, holders,
@@ -248,6 +291,8 @@ All of this state is lost on restart, unless the hub has a vault (see
   role-agnostic compact-JWS and `did:web` primitives — see
   `ARCHITECTURE.md`, "Provenance" for how that crate relates to
   `ds-catalog-broker-rs`.
+- `identity-hub-identities` — the identities of one process and their paths,
+  as `contreforts-config` keeps them. Only in builds with `multi-did`.
 - `identity-hub-http` — the `axum` HTTP surface for both process modes,
   the `identity-hub` binary, and the real `dcp-tck-runtime` conformance
   test (`tests/dcp_tck.rs`).
@@ -269,6 +314,7 @@ repo (`docs/spikes/`, `docs/adr/`, `authority/`).
 crates/
   identity-hub-core/       domain types (did:web identities, DCP wire
                             messages, credential store, scope matcher, STS)
+  identity-hub-identities/ the identities of one process (`multi-did`)
   identity-hub-http/       HTTP surface, binary, and TCK conformance test
     src/
       config.rs             Mode/Config, and how the settings make one
@@ -277,7 +323,8 @@ crates/
       auth.rs                 Self-Issued ID Token validation
       handlers.rs             all DCP HTTP routes, both modes
       oid4vci.rs              OID4VCI issuer + wallet routes
-      main.rs                 the program: start, config import, config show
+      cli.rs                  the program: start, config import, config show
+      main.rs                 `identity-hub`: cli.rs and nothing else
     tests/
       dcp_tck.rs              real dcp-tck-runtime conformance test
       dcp.tck.properties      TCK config bind-mounted into the container

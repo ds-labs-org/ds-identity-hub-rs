@@ -6,6 +6,10 @@
 //! A setting is named as the variable [`import`] reads it from. The identity
 //! keys, the issuer's state and the credentials received are not settings: the
 //! vault has them, and only where it is and its key file are set here.
+//!
+//! With the `multi-did` feature the store can have identities too
+//! (`identity-hub-identities`). Each then says what [`OWN`] are for it, and the other
+//! settings apply to all.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,8 +54,9 @@ const NAMES: [&str; 24] = [
     "IDENTITY_HUB_VAULT_PATH",
     "IDENTITY_HUB_VAULT_KEY_FILE",
 ];
+const STS_SECRET: &str = "IDENTITY_HUB_STS_CLIENT_SECRET";
 const SECRETS: [&str; 3] = [
-    "IDENTITY_HUB_STS_CLIENT_SECRET",
+    STS_SECRET,
     "IDENTITY_HUB_OID4VCI_OFFER_TX_CODE",
     "IDENTITY_HUB_ADMIN_TOKEN",
 ];
@@ -61,11 +66,37 @@ const ROOT_CERTS: &str = "IDENTITY_HUB_EXTRA_ROOT_CERTS";
 
 const KIND: &str = "ds-identity-hub";
 const CLASS: &str = "IdentityHubSettings";
-const SHAPES: &str = include_str!("settings.ttl");
+/// The shape of the settings, and that of an identity when there can be some.
+fn shapes() -> &'static str {
+    #[cfg(not(feature = "multi-did"))]
+    return include_str!("settings.ttl");
+    #[cfg(feature = "multi-did")]
+    {
+        static ALL: LazyLock<String> = LazyLock::new(|| {
+            [
+                include_str!("settings.ttl"),
+                identity_hub_identities::SHAPES,
+            ]
+            .concat()
+        });
+        &ALL
+    }
+}
+
+/// What each identity has of its own, when there are some.
+#[cfg(feature = "multi-did")]
+const OWN: [&str; 4] = [
+    "IDENTITY_HUB_MODE",
+    "IDENTITY_HUB_STS_CLIENT_ID",
+    STS_SECRET,
+    "IDENTITY_HUB_KNOWN_HOLDER_PIDS",
+];
 
 static VALIDATOR: LazyLock<Result<ConnectorValidator, String>> = LazyLock::new(|| {
+    #[cfg(feature = "multi-did")]
+    identity_hub_identities::register().map_err(|e| e.to_string())?;
     register_connector_kind(KIND, CLASS, true).map_err(|e| e.to_string())?;
-    ConnectorValidator::new(SHAPES, &all_connector_kinds()).map_err(|e| e.to_string())
+    ConnectorValidator::new(shapes(), &all_connector_kinds()).map_err(|e| e.to_string())
 });
 
 /// Values by the names of [`NAMES`].
@@ -82,7 +113,7 @@ impl Settings {
                 "set {PATH} to the directory of the settings, and {KEY_FILE} to a file of 32 random bytes that only this program can read (umask 077; head -c 32 /dev/urandom > FILE). {IMPORT}"
             );
         };
-        ConfigStore::open_with_secrets(Path::new(&path), Path::new(&key), SHAPES)
+        ConfigStore::open_with_secrets(Path::new(&path), Path::new(&key), shapes())
             .map(Self)
             .map_err(|e| anyhow::anyhow!("{PATH} {path}: {e}"))
     }
@@ -114,6 +145,9 @@ impl Settings {
         let mut new = self.read()?;
         new.extend(changes.iter().map(|(name, v)| (*name, v.clone())));
         new.retain(|_, value| !value.is_empty());
+        #[cfg(feature = "multi-did")]
+        identities::check(&new, &self.identities()?)?;
+        #[cfg(not(feature = "multi-did"))]
         startup(&new)?;
         let patch = changes
             .iter()
@@ -145,14 +179,123 @@ fn field(name: &str) -> String {
 }
 
 fn startup(kept: &Values) -> anyhow::Result<Startup> {
+    startup_with(kept, |name| kept.get(name).cloned())
+}
+
+fn startup_with(kept: &Values, get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
     // A setting this build would ignore must not look as if it applied.
     for name in kept.keys() {
         if let Some(feature) = missing_feature(name) {
             anyhow::bail!("{name} needs a build with the feature `{feature}`");
         }
     }
-    Startup::from_lookup(|name| kept.get(name).cloned())
+    Startup::from_lookup(get)
 }
+
+/// The identities of the store, each a service of the one process.
+#[cfg(feature = "multi-did")]
+mod identities {
+    use identity_hub_identities::{Identity, SECRET, check_together, list, remove, set};
+
+    use super::*;
+
+    impl Settings {
+        pub(super) fn identities(&self) -> anyhow::Result<Vec<Identity>> {
+            self.with_graph(list)
+        }
+    }
+
+    /// The settings with which `identity` is a service.
+    fn of(identity: &Identity, kept: &Values) -> anyhow::Result<Startup> {
+        startup_with(kept, |name| match name {
+            "IDENTITY_HUB_MODE" => Some(identity.role().as_str().into()),
+            "IDENTITY_HUB_DID_PATH" => Some(identity.did_path().into()),
+            "IDENTITY_HUB_ENDPOINT_PATH" => Some(identity.endpoint_path().into()),
+            "IDENTITY_HUB_STS_CLIENT_ID" => Some(identity.sts_client_id().into()),
+            STS_SECRET => Some(identity.sts_client_secret().into()),
+            "IDENTITY_HUB_KNOWN_HOLDER_PIDS" => identity.known_holder_pids().map(String::from),
+            "IDENTITY_HUB_TRUSTED_ISSUER_DIDS" if identity.trusted_issuer_dids().is_some() => {
+                identity.trusted_issuer_dids().map(String::from)
+            }
+            _ => kept.get(name).cloned(),
+        })
+        .with_context(|| format!("identity {}", identity.name))
+    }
+
+    pub(super) fn startup(kept: &Values, identities: &[Identity]) -> anyhow::Result<Startup> {
+        if identities.is_empty() {
+            anyhow::ensure!(
+                OWN.iter().any(|name| kept.contains_key(name)),
+                "no identity: `identity set` makes one, or IDENTITY_HUB_MODE makes the hub a single service"
+            );
+            return super::startup(kept);
+        }
+        let both: Vec<_> = OWN.into_iter().filter(|n| kept.contains_key(n)).collect();
+        anyhow::ensure!(
+            both.is_empty(),
+            "each identity has its own {}: remove the setting, by importing it empty",
+            both.join(", ")
+        );
+        check_together(identities)?;
+        let mut all = of(&identities[0], kept)?;
+        for identity in &identities[1..] {
+            all.services.extend(of(identity, kept)?.services);
+        }
+        Ok(all)
+    }
+
+    /// Whether `kept` can be, before the first identity too: the settings for all come first.
+    pub(super) fn check(kept: &Values, identities: &[Identity]) -> anyhow::Result<()> {
+        if !identities.is_empty() || OWN.iter().any(|name| kept.contains_key(name)) {
+            return startup(kept, identities).map(|_| ());
+        }
+        let any = [("role", "credential-service"), (SECRET, "any")];
+        let any = any.map(|(field, value)| (field.to_string(), value.to_string()));
+        of(&Identity::changed(&[], "any", &any.into())?, kept).map(|_| ())
+    }
+
+    /// Makes the identity `name`, or changes `fields` of it: each `field=value`, where no value means the
+    /// default. The secret is given as the variable `IDENTITY_HUB_STS_CLIENT_SECRET`. Returns the identity.
+    pub fn set_identity(
+        env: impl Fn(&str) -> Option<String>,
+        name: &str,
+        fields: &[String],
+    ) -> anyhow::Result<Identity> {
+        let mut changes = BTreeMap::new();
+        for field in fields {
+            let (field, value) = field
+                .split_once('=')
+                .with_context(|| format!("{field:?} must be field=value"))?;
+            anyhow::ensure!(
+                field != SECRET,
+                "others could see the secret on the command line: give it as {STS_SECRET}"
+            );
+            let twice = changes.insert(field.to_string(), value.to_string());
+            anyhow::ensure!(twice.is_none(), "{field} is given twice");
+        }
+        if let Some(secret) = value(&env, STS_SECRET) {
+            changes.insert(SECRET.to_string(), secret);
+        }
+        let settings = Settings::from_env(&env)?;
+        let mut identities = settings.identities()?;
+        let new = Identity::changed(&identities, name, &changes)?;
+        identities.retain(|i| i.name != name);
+        identities.push(new.clone());
+        startup(&settings.read()?, &identities)?;
+        settings.with_graph(|graph| set(graph, &new))?;
+        Ok(new)
+    }
+
+    /// Forgets the identity `name`. The vault keeps its key, so the same DID set again is the same identity.
+    pub fn remove_identity(env: impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<()> {
+        let settings = Settings::from_env(&env)?;
+        let found = settings.identities()?.iter().any(|i| i.name == name);
+        anyhow::ensure!(found, "there is no identity {name}");
+        settings.with_graph(|graph| remove(graph, name))
+    }
+}
+#[cfg(feature = "multi-did")]
+pub use identities::{remove_identity, set_identity};
 
 /// The Cargo feature `name` belongs to, if this build is without it.
 fn missing_feature(name: &str) -> Option<&'static str> {
@@ -202,7 +345,8 @@ fn content(name: &str, given: &str) -> anyhow::Result<String> {
 /// A setting given as a variable is an error unless the store has the same: to
 /// ignore it could mean to trust or expose what the operator meant not to.
 pub fn load(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
-    let kept = Settings::from_env(&env)?.read()?;
+    let settings = Settings::from_env(&env)?;
+    let kept = settings.read()?;
     // A wrong path, say.
     anyhow::ensure!(!kept.is_empty(), "{PATH} has no settings: {IMPORT}");
     let given = NAMES
@@ -225,6 +369,9 @@ pub fn load(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
         let same = names(same);
         tracing::warn!("no longer needed as variables, as {PATH} has them: {same}");
     }
+    #[cfg(feature = "multi-did")]
+    return identities::startup(&kept, &settings.identities()?);
+    #[cfg(not(feature = "multi-did"))]
     startup(&kept)
 }
 
@@ -250,12 +397,19 @@ pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<[Vec<&'sta
 /// The settings kept, one `NAME=value` a line, without the secrets. In a value,
 /// a line break is `\n`.
 pub fn show(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    let kept = Settings::from_env(&env)?.read()?;
+    let settings = Settings::from_env(&env)?;
+    let kept = settings.read()?;
     let line = |(name, value): (&'static str, String)| match SECRETS.contains(&name) {
         true => format!("{name} is set (secret)\n"),
         false => format!("{name}={}\n", value.replace('\n', "\\n")),
     };
-    Ok(kept.into_iter().map(line).collect())
+    let shown: String = kept.into_iter().map(line).collect();
+    #[cfg(feature = "multi-did")]
+    let shown = settings
+        .identities()?
+        .iter()
+        .fold(shown, |shown, identity| format!("{shown}{identity}\n"));
+    Ok(shown)
 }
 
 /// Whether the variable `name` is one that this module reads.
@@ -271,7 +425,7 @@ pub fn is_unknown(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{HolderApproval, Mode};
+    use crate::config::{Config, HolderApproval, Mode, VaultFiles};
 
     struct Env(tempfile::TempDir, BTreeMap<String, String>);
 
@@ -313,6 +467,11 @@ mod tests {
     ];
     const ROOT: &str = include_str!("../tests/test-root.pem");
 
+    fn only(mut startup: Startup) -> (Config, Option<VaultFiles>) {
+        assert_eq!(startup.services.len(), 1);
+        (startup.services.remove(0), startup.vault)
+    }
+
     fn error<T>(result: anyhow::Result<T>) -> String {
         format!("{:#}", result.err().expect("no error"))
     }
@@ -327,19 +486,20 @@ mod tests {
     /// Else a secret would be stored in clear, or a setting not at all.
     #[test]
     fn the_declaration_has_every_setting_and_says_which_are_secret() {
+        let shapes = include_str!("settings.ttl");
         for name in NAMES {
             let start = format!("hub:{} ; sh:name \"{name}\" ;", field(name));
-            let at = SHAPES.find(&start).unwrap_or_else(|| panic!("{name}"));
-            let property = SHAPES[at..].split(']').next().unwrap();
+            let at = shapes.find(&start).unwrap_or_else(|| panic!("{name}"));
+            let property = shapes[at..].split(']').next().unwrap();
             let secret = property.contains("contreforts:secret true");
             assert_eq!(secret, SECRETS.contains(&name), "{name}");
         }
-        assert_eq!(SHAPES.matches("sh:path").count(), NAMES.len());
+        assert_eq!(shapes.matches("sh:path").count(), NAMES.len());
     }
 
     #[test]
     fn the_defaults() {
-        let Startup { config, vault } = started(&[]).unwrap();
+        let (config, vault) = only(started(&[]).unwrap());
         assert_eq!(vault, None);
         assert_eq!(config.mode, Mode::CredentialService);
         assert_eq!(config.bind_addr.to_string(), "0.0.0.0:8080");
@@ -354,7 +514,7 @@ mod tests {
         assert_eq!(config.issuer.definitions(0).len(), 1);
         #[cfg(feature = "oid4vci")]
         assert!(!config.oid4vci_offer_endpoint && config.oid4vci_client_id.is_none());
-        let moved = started(&[("BIND", "127.0.0.1:81")]).unwrap().config;
+        let moved = only(started(&[("BIND", "127.0.0.1:81")]).unwrap()).0;
         assert_eq!(moved.did_host, "localhost:81");
     }
 
@@ -411,7 +571,7 @@ mod tests {
         // With the files too, though only their content was kept.
         load(env.with(&known)).unwrap();
         std::fs::remove_file(&issuer).unwrap();
-        let Startup { config, vault } = load(env.with(&[])).unwrap();
+        let (config, vault) = only(load(env.with(&[])).unwrap());
         assert_eq!(config.mode, Mode::IssuerService);
         assert_eq!(config.bind_addr.to_string(), "127.0.0.1:1");
         assert_eq!(config.base_url(), "https://hub.example");
@@ -462,9 +622,7 @@ mod tests {
             ("https://Registry.example", "did:web:registry.example"),
             ("http://localhost:8090/", "did:web:localhost%3A8090"),
         ] {
-            let config = started(&[("TRUSTED_ISSUERS_REGISTRY", url)])
-                .unwrap()
-                .config;
+            let (config, _) = only(started(&[("TRUSTED_ISSUERS_REGISTRY", url)]).unwrap());
             assert_eq!(config.trusted_issuers_registry.unwrap().did, did);
         }
         assert!(started(&[("TRUSTED_ISSUERS_REGISTRY_DID", "did:web:r")]).is_err());
@@ -478,7 +636,7 @@ mod tests {
         let imported = import(env.with(&[("DID_HOST", " b "), ("ADMIN_TOKEN", "")])).unwrap();
         let [kept, removed] = [["IDENTITY_HUB_DID_HOST"], ["IDENTITY_HUB_ADMIN_TOKEN"]];
         assert_eq!(imported, [kept, removed]);
-        let config = load(env.with(&[])).unwrap().config;
+        let (config, _) = only(load(env.with(&[])).unwrap());
         assert_eq!(config.did_host, "b");
         assert_eq!(config.admin_token, None);
         assert_eq!(config.sts_client_secret, "s3cret-of-the-sts");
@@ -569,5 +727,92 @@ mod tests {
         assert!(is_unknown("IDENTITY_HUB_TRUSTED_ISSUER_DID"));
         assert!(!is_unknown("IDENTITY_HUB_TRUSTED_ISSUER_DIDS"));
         assert!(!is_unknown("HOME"));
+    }
+
+    #[cfg(feature = "multi-did")]
+    fn fields(fields: &[&str]) -> Vec<String> {
+        fields.iter().map(|f| f.to_string()).collect()
+    }
+
+    #[cfg(feature = "multi-did")]
+    #[test]
+    fn each_identity_is_a_service_with_its_paths_and_the_settings_of_all() {
+        let env = Env::new();
+        let secret = |s: &str| env.with(&[("STS_CLIENT_SECRET", s)]);
+        let all = [
+            ("DID_HOST", "p.example"),
+            ("INSECURE_HTTP", "false"),
+            ("TRUSTED_ISSUER_DIDS", "did:web:p.example:id:issuer"),
+            #[cfg(feature = "vault-oxdb")]
+            ("VAULT_PATH", "/v"),
+            #[cfg(feature = "vault-oxdb")]
+            ("VAULT_KEY_FILE", "/k"),
+        ];
+        // First: an identity is only accepted with them.
+        import(env.with(&all)).unwrap();
+        assert!(error(load(env.with(&[]))).contains("no identity"));
+
+        set_identity(secret("one"), "issuer", &fields(&["role=issuer-service"])).unwrap();
+        let holder = fields(&["role=credential-service", "didPath=/", "knownHolderPids=p"]);
+        set_identity(secret("two"), "participant", &holder).unwrap();
+        let other = fields(&["role=credential-service", "trustedIssuerDids=did:web:other"]);
+        set_identity(secret("three"), "matrix", &other).unwrap();
+
+        let Startup { services, vault } = load(env.with(&[])).unwrap();
+        assert_eq!(vault.is_some(), cfg!(feature = "vault-oxdb"));
+        let seen = services.iter().map(|c| (c.did_path.as_str(), c.base_url()));
+        assert_eq!(
+            seen.collect::<Vec<_>>(),
+            [
+                ("id/issuer", "https://p.example/dcp/issuer".to_string()),
+                ("id/matrix", "https://p.example/dcp/matrix".to_string()),
+                ("", "https://p.example/dcp/participant".to_string()),
+            ]
+        );
+        assert_eq!(services[0].mode, Mode::IssuerService);
+        assert_eq!(services[0].sts_client_secret, "one");
+        assert_eq!(services[1].trusted_issuer_dids, ["did:web:other"]);
+        assert!(services[1].known_holder_pids.is_empty());
+        let issuers = &services[2].trusted_issuer_dids;
+        assert_eq!(issuers, &["did:web:p.example:id:issuer"]);
+        assert_eq!(services[2].known_holder_pids, ["p"]);
+
+        let shown = show(env.with(&[])).unwrap();
+        assert!(shown.contains("identity matrix: role=credential-service didPath=/id/matrix"));
+        assert!(!shown.contains("three"), "{shown}");
+
+        // One is changed alone, and its secret stays.
+        set_identity(env.with(&[]), "matrix", &fields(&["endpointPath=/hub"])).unwrap();
+        remove_identity(env.with(&[]), "participant").unwrap();
+        let services = load(env.with(&[])).unwrap().services;
+        assert_eq!(services.len(), 2);
+        assert_eq!(services[1].base_url(), "https://p.example/hub");
+        assert_eq!(services[1].sts_client_secret, "three");
+    }
+
+    #[cfg(feature = "multi-did")]
+    #[test]
+    fn a_single_service_and_identities_exclude_each_other() {
+        let env = Env::new();
+        let role = fields(&["role=credential-service"]);
+        let secret = |s: &str| env.with(&[("STS_CLIENT_SECRET", s)]);
+        import(env.with(&MINIMUM)).unwrap();
+        let refused = error(set_identity(secret("one"), "matrix", &role));
+        assert!(refused.contains("IDENTITY_HUB_MODE"), "{refused}");
+
+        import(env.with(&[("MODE", ""), ("STS_CLIENT_SECRET", ""), ("DID_HOST", "a")])).unwrap();
+        set_identity(secret("one"), "matrix", &role).unwrap();
+        assert!(import(env.with(&MINIMUM)).is_err());
+        // Nothing that could not start is kept.
+        assert!(set_identity(secret("one"), "agent", &role).is_err());
+        assert!(set_identity(env.with(&[]), "agent", &role).is_err());
+        assert!(set_identity(env.with(&[]), "matrix", &fields(&["didPath=/x"])).is_err());
+        assert!(set_identity(env.with(&[]), "matrix", &fields(&["trustedIssuerDids=,"])).is_err());
+        assert!(set_identity(env.with(&[]), "matrix", &fields(&["role"])).is_err());
+        let on_the_line = fields(&["stsClientSecret=x"]);
+        assert!(error(set_identity(env.with(&[]), "matrix", &on_the_line)).contains("others"));
+        assert!(import(env.with(&[("BIND", "8080")])).is_err());
+        assert!(remove_identity(env.with(&[]), "agent").is_err());
+        assert_eq!(load(env.with(&[])).unwrap().services.len(), 1);
     }
 }

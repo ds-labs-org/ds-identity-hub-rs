@@ -1197,6 +1197,24 @@ writes. The README, "Settings", says how to use it. Decisions:
 - **contreforts-oxdb always.** `contreforts-config` stores in it, so a build
   without the `vault-oxdb` feature has it as well.
 
+## Several identities in one process
+
+With the `multi-did` feature, `identity_hub_http::build_together` makes one
+`AppState` per identity, as `build_with_vault` does for one, and merges their
+routers. Nothing is shared but the listener and the vault, which already has a
+graph and a key per DID: no handler looks for the identity a request is for,
+so none can take the wrong one.
+
+- `Config::did_path` and `Config::endpoint_path` are the paths. Without the
+  feature they are what they always were: the segment of the mode, and none.
+- `identity-hub-identities` declares an identity as a kind of
+  `contreforts-config`, and refuses paths that overlap. `src/settings.rs` makes
+  each a `Config`, from the settings for all and what the identity has itself.
+- The program is `identity_hub_http::cli::run`, so another program can be the
+  hub too, with routes of its own.
+
+`tests/multi_did.rs` has an issuer and two holders on a real listener.
+
 ## Persistent identity keys
 
 **2026-12-24.** Every identity gets its key from an
@@ -1967,7 +1985,8 @@ ds-identity-hub-rs/
         admin.rs            Issuer Admin API router (separate listener).
         settings.rs         the settings, kept by contreforts-config (settings.ttl
                             declares them)
-        main.rs             `identity-hub`, `identity-hub config import|show`;
+        main.rs             `identity-hub`: cli.rs and nothing else.
+        cli.rs              start, `config import|show`, `identity set|remove`;
                             also runs the one-off Contreforts round-trip
                             proof at startup (Credential Service mode).
       tests/
