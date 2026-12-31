@@ -1213,10 +1213,33 @@ so none can take the wrong one.
 - The role and `endpointPath` of an issuer can't be changed: the URLs of its
   revocation lists are in the credentials it signed.
 - A build without the feature refuses a store that has identities.
+- `identity remove` keeps what the vault has, and `identity purge` erases it
+  (`Vault::forget`): the key with the records, never the records alone. An issuer
+  that kept its key would start a new revocation list, so what it had revoked would
+  be valid again.
 - The program is `identity_hub_http::cli::run`, so another program can be the
   hub too, with routes of its own.
 
 `tests/multi_did.rs` has an issuer and two holders on a real listener.
+
+## The commands over the admin API
+
+Each command of the program has an endpoint on the admin listener, in either mode:
+`src/commands.rs`. The README, "Admin API", has the table. Decisions:
+
+- **The same code.** A handler calls the function of `src/settings.rs` that the
+  command calls, so both refuse the same. As with the command, a change is for the
+  next start: a running service never sees its settings change.
+- **The store is opened for each request**, and closed after it, since only one
+  program at a time can have it. Requests wait for each other; while a command has
+  it the answer is `503`.
+- **The vault is the hub's while it runs**, so `identity purge` then only works
+  over the API, with the open vault, and only for a DID that the process does not
+  host: a service would go on with the key it read, and write among nothing.
+- **Contents, not paths.** The commands read the files their user names. Over the
+  API the files would be the hub's, and an error could tell what is in them.
+
+`tests/admin_commands.rs` has the program itself, with both ways to ask.
 
 ## Persistent identity keys
 
@@ -1559,7 +1582,7 @@ What is real:
 
 - **A separate, token-gated listener.** `identity_hub_http::build_admin`
   returns a router only for an Issuer Service with a non-empty admin token
-  (deny by default); `main.rs` serves it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
+  (deny by default); `cli.rs` serves it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
   default. The bearer check runs before routing, with a constant-time
   comparison and a case-insensitive scheme name, so unknown paths are
   `401` too; with the token, unknown paths, wrong methods and bad path
@@ -1985,15 +2008,20 @@ ds-identity-hub-rs/
                             holder registry, issuance-process/issued-
                             credential records, status list, QuerySpec.
         persistence.rs      Saves the issuer's state in the vault.
-        admin.rs            Issuer Admin API router (separate listener).
+        admin.rs            Issuer Admin API routes, and the token of the
+                            admin listener.
+        commands.rs         the commands of cli.rs over the admin API.
         settings.rs         the settings, kept by contreforts-config (settings.ttl
                             declares them)
         main.rs             `identity-hub`: cli.rs and nothing else.
-        cli.rs              start, `config import|show`, `identity set|remove`;
+        cli.rs              start, `config import|show`,
+                            `identity set|remove|purge`;
                             also runs the one-off Contreforts round-trip
                             proof at startup (Credential Service mode).
       tests/
         dcp_tck.rs               Real dcp-tck-runtime conformance test.
+        admin_commands.rs        The commands, over the admin API and on the
+                                  command line (the program itself).
         issuer_admin_api.rs      Issuer Admin API contract, approval flow,
                                   StatusList2021 revocation (real HTTP, no
                                   Docker/TCK needed).

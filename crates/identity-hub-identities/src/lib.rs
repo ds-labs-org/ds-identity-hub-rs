@@ -80,12 +80,8 @@ impl std::fmt::Debug for Identity {
 impl std::fmt::Display for Identity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "identity {}:", self.name)?;
-        for name in FIELDS {
-            if let Some(value) = self.get(name) {
-                write!(f, " {name}={value}")?;
-            }
-        }
-        Ok(())
+        self.shown()
+            .try_for_each(|(field, value)| write!(f, " {field}={value}"))
     }
 }
 
@@ -146,6 +142,13 @@ impl Identity {
 
     fn get(&self, field: &str) -> Option<&str> {
         self.fields.get(field).map(String::as_str)
+    }
+
+    /// Its fields, without the secret.
+    pub fn shown(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        FIELDS
+            .into_iter()
+            .filter_map(|field| Some((field, self.get(field)?)))
     }
 
     fn expect(&self, field: &str) -> &str {

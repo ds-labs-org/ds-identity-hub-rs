@@ -149,6 +149,25 @@ impl Vault for OxdbVault {
         *store.rows.lock().unwrap_or_else(PoisonError::into_inner) = rows;
         Ok(Box::new(store))
     }
+
+    fn forget(&self, did: &str) -> Result<bool, StoreError> {
+        let error = |e: &dyn std::fmt::Display| StoreError(format!("{did}: {e}"));
+        let graph = NamedNode::new(did).map_err(|e| error(&e))?;
+        let _create = self.create.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self
+            .store
+            .contains_named_graph(&graph)
+            .map_err(|e| error(&e))?
+        {
+            return Ok(false);
+        }
+        self.store
+            .remove_named_graph(&graph)
+            // Out of the files too, which would keep it for a day.
+            .and_then(|()| self.store.optimize())
+            .map_err(|e| error(&e))?;
+        Ok(true)
+    }
 }
 
 /// The records of one service. Their numbers keep them in order.

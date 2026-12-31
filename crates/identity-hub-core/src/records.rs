@@ -76,10 +76,17 @@ pub trait Vault: KeyStore {
     /// The records of the service `did`. Asked once per service: two stores
     /// of the same one would overwrite each other's records.
     fn records(&self, did: &str) -> Result<Box<dyn RecordStore>, StoreError>;
+
+    /// Erases the key and the records of `did`, for good. `false` if there was nothing. Not for a
+    /// service that runs: it would go on with what it read, and write among nothing.
+    fn forget(&self, did: &str) -> Result<bool, StoreError>;
 }
 
 impl Vault for EphemeralKeys {
     fn records(&self, _: &str) -> Result<Box<dyn RecordStore>, StoreError> {
         Ok(Box::new(NoRecords))
+    }
+    fn forget(&self, _: &str) -> Result<bool, StoreError> {
+        Ok(false)
     }
 }

@@ -2,6 +2,7 @@
 //! another program can be this too, with routes of its own.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Router;
 use identity_hub_core::keys::EphemeralKeys;
@@ -11,8 +12,9 @@ use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+use crate::commands::Commands;
 use crate::config::{Startup, VaultFiles};
-use crate::{AppState, Mode, build_admin, build_together, settings, start_tasks};
+use crate::{AppState, Mode, build_hub_admin, build_together, settings, start_tasks};
 
 pub struct Program {
     pub name: &'static str,
@@ -30,7 +32,9 @@ const IDENTITIES: &str = "
                                     knownHolderPids or oid4vciClientId; no value is the
                                     default. Its secret is the variable
                                     IDENTITY_HUB_STS_CLIENT_SECRET
-       PROGRAM identity remove NAME forget it; the vault keeps its key and credentials";
+       PROGRAM identity remove NAME forget it; the vault keeps its key and credentials
+       PROGRAM identity purge DID   erase these from the vault, for good, once no identity
+                                    has the DID";
 #[cfg(not(feature = "multi-did"))]
 const IDENTITIES: &str = "";
 
@@ -38,6 +42,8 @@ const USAGE: &str = "usage: PROGRAM                 start
        PROGRAM config import   keep the settings given as variables
        PROGRAM config show     print the settings, without the secrets
        PROGRAM --versionIDENTITIES
+
+Each command has an endpoint of the admin API too: see README.md, \"Admin API\".
 
 There are no options any more: `--did-host H` is the setting IDENTITY_HUB_DID_HOST=H,
 and `credential-service` or `issuer-service` is IDENTITY_HUB_MODE. See README.md, \"Settings\".";
@@ -149,18 +155,41 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         }
         #[cfg(feature = "multi-did")]
         ["identity", "remove", name] => {
-            settings::remove_identity(variable, name)?;
+            let did = settings::remove_identity(variable, name)?;
+            let did = did.as_deref().unwrap_or("DID");
             println!(
-                "removed: {name}. The vault keeps its key and its credentials, for whoever has the \
-                 same DID next"
+                "removed: {name}. A vault keeps its key and its credentials, for whoever has the \
+                 same DID next. To erase them for good: {} identity purge {did}",
+                program.name
             );
+            return Ok(());
+        }
+        #[cfg(feature = "multi-did")]
+        ["identity", "purge", did] => {
+            settings::purge(variable, did, |files| {
+                let files = files.ok_or_else(settings::no_vault)?;
+                // To open it would make one.
+                let path = files.path.display();
+                anyhow::ensure!(files.path.exists(), "there is no vault at {path}");
+                let vault = open_vault(&files).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e}. While the hub runs only its admin API can: POST /v1alpha/vault/purge"
+                    )
+                })?;
+                settings::forget(vault.as_ref(), did)
+            })?;
+            println!("purged: {did}. Its key and its credentials are gone for good");
             return Ok(());
         }
         _ => anyhow::bail!("{usage}"),
     }
 
     let Startup { services, vault } = settings::load(variable)?;
-    let vault = vault.map(|files| open_vault(&files).unwrap_or_else(|e| exit_on_vault_error(e)));
+    let vault: Option<Arc<dyn Vault>> = vault.map(|files| {
+        open_vault(&files)
+            .unwrap_or_else(|e| exit_on_vault_error(e))
+            .into()
+    });
 
     if vault.is_none() {
         tracing::warn!(
@@ -169,9 +198,8 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
              what this process signs then stops verifying"
         );
     }
-    let vault = vault.as_deref().unwrap_or(&EphemeralKeys);
-    let (states, router) =
-        build_together(services, vault).unwrap_or_else(|e| exit_on_vault_error(e));
+    let (states, router) = build_together(services, vault.as_deref().unwrap_or(&EphemeralKeys))
+        .unwrap_or_else(|e| exit_on_vault_error(e));
     for state in &states {
         tracing::info!(
             mode = ?state.config.mode,
@@ -181,21 +209,29 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         );
         check(state).await;
     }
-    let issuer = states.iter().find(|s| s.mode() == Mode::IssuerService);
     // The settings for all: the same in each.
     let config = states[0].config.clone();
 
-    if config.admin_token.is_some() && issuer.is_none() {
-        tracing::warn!(
-            "IDENTITY_HUB_ADMIN_TOKEN is ignored: the Issuer Admin API is that of an issuer-service"
-        );
-    }
-    let admin = match issuer.and_then(build_admin) {
+    let place = variables
+        .iter()
+        .filter(|(name, _)| settings::is_place(name));
+    let commands = Commands {
+        place: place.map(|(k, v)| (k.clone(), v.clone())).collect(),
+        #[cfg(feature = "multi-did")]
+        vault: vault.clone(),
+        #[cfg(feature = "multi-did")]
+        hosted: states
+            .iter()
+            .map(|s| s.identity.own_did().to_string())
+            .collect(),
+        one_at_a_time: Default::default(),
+    };
+    let admin = match build_hub_admin(&states, commands) {
         Some(admin_router) => {
             let listener = match tokio::net::TcpListener::bind(config.admin_bind).await {
                 Ok(listener) => listener,
                 Err(err) => {
-                    tracing::error!(error = %err, bind = %config.admin_bind, "cannot bind the Issuer Admin API");
+                    tracing::error!(error = %err, bind = %config.admin_bind, "cannot bind the admin API");
                     std::process::exit(1);
                 }
             };
@@ -203,7 +239,7 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
                 admin_bind = %config.admin_bind,
                 participant_context_id = %config.participant_context_id,
                 holder_approval = ?config.holder_approval,
-                "serving the Issuer Admin API"
+                "serving the admin API"
             );
             Some(tokio::spawn(async move {
                 axum::serve(listener, admin_router).await

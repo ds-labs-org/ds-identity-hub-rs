@@ -20,6 +20,8 @@ use contreforts_config::{
     ConfigGraph, ConfigGraphError, ConfigStore, Scope, all_connector_kinds, register_connector_kind,
 };
 use contreforts_declaration::ConnectorValidator;
+#[cfg(feature = "multi-did")]
+use identity_hub_identities::Identity;
 
 use crate::config::Startup;
 use crate::issuer_config::IssuerConfig;
@@ -102,6 +104,20 @@ static VALIDATOR: LazyLock<Result<ConnectorValidator, String>> = LazyLock::new(|
     ConnectorValidator::new(shapes(), &all_connector_kinds()).map_err(|e| e.to_string())
 });
 
+/// What was not done for another reason than what was asked, which any other error is about.
+#[derive(Debug, thiserror::Error)]
+pub enum Refused {
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    /// Another program has the store open, or it can't be read.
+    #[error("{0}")]
+    Unavailable(String),
+    #[error("{0}")]
+    Storage(String),
+}
+
 /// Values by the names of [`NAMES`].
 type Values = BTreeMap<&'static str, String>;
 
@@ -118,7 +134,7 @@ impl Settings {
         };
         ConfigStore::open_with_secrets(Path::new(&path), Path::new(&key), shapes())
             .map(Self)
-            .map_err(|e| anyhow::anyhow!("{PATH} {path}: {e}"))
+            .map_err(|e| Refused::Unavailable(format!("{PATH} {path}: {e}")).into())
     }
 
     fn with_graph<R>(
@@ -129,7 +145,10 @@ impl Settings {
             .as_ref()
             .map_err(|e| anyhow::Error::msg(e.clone()))?;
         let graph = ConfigGraph::with_validator(&self.0, validator.declarations(), validator);
-        f(&graph).map_err(|e| anyhow::anyhow!("{e}"))
+        f(&graph).map_err(|e| match e {
+            ConfigGraphError::Store(_) => Refused::Storage(e.to_string()).into(),
+            e => anyhow::anyhow!("{e}"),
+        })
     }
 
     /// A build without the feature would host none of them, and say nothing.
@@ -138,7 +157,8 @@ impl Settings {
         let found = self.0.select(
             "SELECT ?i WHERE { GRAPH ?g { \
              ?i a <https://ds42.org/ontologies/ds-identity-hub-rs/config#HostedIdentity> } } LIMIT 1",
-        )?;
+        );
+        let found = found.map_err(|e| Refused::Storage(e.to_string()))?;
         anyhow::ensure!(
             found.is_empty(),
             "{PATH} has identities, which need a build with the feature `multi-did`"
@@ -214,9 +234,11 @@ fn startup_with(kept: &Values, get: impl Fn(&str) -> Option<String>) -> anyhow::
 /// The identities of the store, each a service of the one process.
 #[cfg(feature = "multi-did")]
 mod identities {
-    use identity_hub_identities::{Identity, SECRET, check_together, list, names, remove, set};
+    use identity_hub_core::records::Vault;
+    use identity_hub_identities::{SECRET, check_together, list, names, remove, set};
 
     use super::*;
+    use crate::config::VaultFiles;
 
     impl Settings {
         pub(super) fn identities(&self) -> anyhow::Result<Vec<Identity>> {
@@ -254,6 +276,11 @@ mod identities {
             _ => kept.get(name).cloned(),
         })
         .with_context(|| format!("identity {}", identity.name))
+    }
+
+    /// The DID of `identity`.
+    pub(super) fn did(identity: &Identity, kept: &Values) -> anyhow::Result<String> {
+        Ok(of(identity, kept)?.services[0].own_did())
     }
 
     pub(super) fn startup(kept: &Values, identities: &[Identity]) -> anyhow::Result<Startup> {
@@ -315,27 +342,94 @@ mod identities {
         if let Some(secret) = value(&env, STS_SECRET) {
             changes.insert(SECRET.to_string(), secret);
         }
+        change_identity(env, name, &changes).map(|(identity, _)| identity)
+    }
+
+    /// [`set_identity`], with the secret among the `changes`. Returns its DID too.
+    pub(crate) fn change_identity(
+        env: impl Fn(&str) -> Option<String>,
+        name: &str,
+        changes: &BTreeMap<String, String>,
+    ) -> anyhow::Result<(Identity, String)> {
         let settings = Settings::from_env(&env)?;
+        let kept = settings.read()?;
         let mut identities = settings.identities()?;
-        let new = Identity::changed(&identities, name, &changes)?;
+        let new = Identity::changed(&identities, name, changes)?;
         identities.retain(|i| i.name != name);
         identities.push(new.clone());
-        startup(&settings.read()?, &identities)?;
+        startup(&kept, &identities)?;
+        let did = did(&new, &kept)?;
         settings.with_graph(|graph| set(graph, &new))?;
-        Ok(new)
+        Ok((new, did))
     }
 
     /// Forgets the identity `name`, even one that the hub refuses to start with. The vault keeps its key
-    /// and its credentials, so the same DID set again is the same identity.
-    pub fn remove_identity(env: impl Fn(&str) -> Option<String>, name: &str) -> anyhow::Result<()> {
+    /// and its credentials, so the same DID set again is the same identity, until [`purge`]. Returns the
+    /// DID, if it had a valid one.
+    pub fn remove_identity(
+        env: impl Fn(&str) -> Option<String>,
+        name: &str,
+    ) -> anyhow::Result<Option<String>> {
         let settings = Settings::from_env(&env)?;
-        let found = settings.with_graph(names)?.iter().any(|n| n == name);
-        anyhow::ensure!(found, "there is no identity {name}");
-        settings.with_graph(|graph| remove(graph, name))
+        if !settings.with_graph(names)?.iter().any(|n| n == name) {
+            return Err(Refused::NotFound(format!("there is no identity {name}")).into());
+        }
+        let kept = settings.read()?;
+        let identities = settings.identities().unwrap_or_default();
+        let identity = identities.iter().find(|i| i.name == name);
+        let did = identity.and_then(|identity| did(identity, &kept).ok());
+        settings.with_graph(|graph| remove(graph, name))?;
+        Ok(did)
+    }
+
+    pub(crate) fn no_vault() -> anyhow::Error {
+        Refused::NotFound("the hub has no vault, so it keeps nothing".to_string()).into()
+    }
+
+    /// What [`purge`] takes to erase `did` from `vault`.
+    pub(crate) fn forget(vault: &dyn Vault, did: &str) -> anyhow::Result<bool> {
+        Ok(vault
+            .forget(did)
+            .map_err(|e| Refused::Storage(e.to_string()))?)
+    }
+
+    /// Erases `did` from the vault with `forget`, which is given where the vault is and returns whether
+    /// it had something. Refuses the DID of an identity, or of the hub: it would have a new key at the
+    /// next start. Nobody can set one meanwhile, as the store is open.
+    pub fn purge(
+        env: impl Fn(&str) -> Option<String>,
+        did: &str,
+        forget: impl FnOnce(Option<VaultFiles>) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(did.starts_with("did:"), "{did:?} is not a DID");
+        let settings = Settings::from_env(&env)?;
+        let kept = settings.read()?;
+        let identities = settings.identities()?;
+        for identity in &identities {
+            if self::did(identity, &kept)? == did {
+                let name = &identity.name;
+                let why = format!("{did} is that of the identity {name}: remove {name} first");
+                return Err(Refused::Conflict(why).into());
+            }
+        }
+        if identities.is_empty() && OWN.iter().any(|name| kept.contains_key(name)) {
+            let hub = super::startup(&kept)?;
+            if hub.services[0].own_did() == did {
+                return Err(Refused::Conflict(format!("{did} is that of the hub")).into());
+            }
+        }
+        let file = |name| kept.get(name).map(Into::into);
+        let files = file("IDENTITY_HUB_VAULT_PATH").zip(file("IDENTITY_HUB_VAULT_KEY_FILE"));
+        match forget(files.map(|(path, key_file)| VaultFiles { path, key_file }))? {
+            true => Ok(()),
+            false => Err(Refused::NotFound(format!("the vault has nothing of {did}")).into()),
+        }
     }
 }
 #[cfg(feature = "multi-did")]
-pub use identities::{remove_identity, set_identity};
+pub(crate) use identities::{change_identity, forget, no_vault};
+#[cfg(feature = "multi-did")]
+pub use identities::{purge, remove_identity, set_identity};
 
 /// The Cargo feature `name` belongs to, if this build is without it.
 fn missing_feature(name: &str) -> Option<&'static str> {
@@ -360,13 +454,10 @@ fn content(name: &str, given: &str) -> anyhow::Result<String> {
     };
     match name {
         _ if given.is_empty() => Ok(String::new()),
-        ISSUER_CONFIG => {
-            let json = String::from_utf8(read(given)?)?;
-            // As it is, since reading it as any JSON would hide a repeated field.
-            IssuerConfig::parse(&json).map_err(|e| anyhow::anyhow!("{name}: {given}: {e}"))?;
-            let json: serde_json::Value = serde_json::from_str(&json)?;
-            Ok(json.to_string())
-        }
+        ISSUER_CONFIG => issuer_config(
+            &format!("{name}: {given}"),
+            &String::from_utf8(read(given)?)?,
+        ),
         ROOT_CERTS => {
             let mut pem = String::new();
             for path in crate::config::list(given).with_context(|| name.to_string())? {
@@ -378,6 +469,14 @@ fn content(name: &str, given: &str) -> anyhow::Result<String> {
         }
         _ => Ok(given.to_string()),
     }
+}
+
+/// `json` in one line, if it can be the setting. `what` is for the error.
+fn issuer_config(what: &str, json: &str) -> anyhow::Result<String> {
+    // As it is, since reading it as any JSON would hide a repeated field.
+    IssuerConfig::parse(json).map_err(|e| anyhow::anyhow!("{what}: {e}"))?;
+    let json: serde_json::Value = serde_json::from_str(json)?;
+    Ok(json.to_string())
 }
 
 /// What to start with.
@@ -418,6 +517,24 @@ pub fn load(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Startup> {
 /// Keeps the settings given as variables, removes those given empty, and leaves
 /// the others as they are. Returns the names of those kept and those removed.
 pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<[Vec<&'static str>; 2]> {
+    import_with(env, content)
+}
+
+/// [`import`], of settings that someone else gives: what a file would have is given itself, as the files
+/// here are not theirs to name.
+pub(crate) fn import_contents(
+    env: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<[Vec<&'static str>; 2]> {
+    import_with(env, |name, given| match name {
+        ISSUER_CONFIG if !given.is_empty() => issuer_config(name, given),
+        _ => Ok(given.to_string()),
+    })
+}
+
+fn import_with(
+    env: impl Fn(&str) -> Option<String>,
+    content: impl Fn(&str, &str) -> anyhow::Result<String>,
+) -> anyhow::Result<[Vec<&'static str>; 2]> {
     let mut given = Values::new();
     for name in NAMES {
         if let Some(value) = env(name) {
@@ -434,32 +551,69 @@ pub fn import(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<[Vec<&'sta
     Ok([kept, removed])
 }
 
+/// What is kept, without the secrets.
+pub(crate) struct Shown {
+    /// Without the value of a secret.
+    pub settings: Vec<(&'static str, Option<String>)>,
+    /// Each with its DID, if the settings give it one.
+    #[cfg(feature = "multi-did")]
+    pub identities: Vec<(Identity, Option<String>)>,
+}
+
+pub(crate) fn shown(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<Shown> {
+    let settings = Settings::from_env(&env)?;
+    let kept = settings.read()?;
+    #[cfg(feature = "multi-did")]
+    let identities = {
+        let with_did = |identity| {
+            let did = identities::did(&identity, &kept).ok();
+            (identity, did)
+        };
+        let identities = settings.identities()?.into_iter();
+        identities.map(with_did).collect()
+    };
+    let shown = |(name, value)| (name, (!SECRETS.contains(&name)).then_some(value));
+    Ok(Shown {
+        settings: kept.into_iter().map(shown).collect(),
+        #[cfg(feature = "multi-did")]
+        identities,
+    })
+}
+
 /// The settings kept, one `NAME=value` a line, without the secrets. In a value,
 /// a line break is `\n`.
 pub fn show(env: impl Fn(&str) -> Option<String>) -> anyhow::Result<String> {
-    let settings = Settings::from_env(&env)?;
-    let kept = settings.read()?;
-    let line = |(name, value): (&'static str, String)| match SECRETS.contains(&name) {
-        true => format!("{name} is set (secret)\n"),
-        false => format!("{name}={}\n", value.replace('\n', "\\n")),
+    let shown = shown(env)?;
+    let line = |(name, value): (&'static str, Option<String>)| match value {
+        None => format!("{name} is set (secret)\n"),
+        Some(value) => format!("{name}={}\n", value.replace('\n', "\\n")),
     };
-    let shown: String = kept.into_iter().map(line).collect();
+    let lines: String = shown.settings.into_iter().map(line).collect();
     #[cfg(feature = "multi-did")]
-    let shown = settings
-        .identities()?
+    let lines = shown
+        .identities
         .iter()
-        .fold(shown, |shown, identity| format!("{shown}{identity}\n"));
-    Ok(shown)
+        .fold(lines, |lines, (identity, _)| format!("{lines}{identity}\n"));
+    Ok(lines)
+}
+
+/// Whether the variable `name` says where the settings are.
+pub(crate) fn is_place(name: &str) -> bool {
+    [PATH, KEY_FILE].contains(&name)
+}
+
+pub(crate) fn is_setting(name: &str) -> bool {
+    NAMES.contains(&name)
 }
 
 /// Whether the variable `name` is one that this module reads.
 pub fn is_read(name: &str) -> bool {
-    [PATH, KEY_FILE].contains(&name) || NAMES.contains(&name)
+    is_place(name) || is_setting(name)
 }
 
 /// Whether the variable `name` looks like a setting but isn't one.
 pub fn is_unknown(name: &str) -> bool {
-    name.starts_with(PREFIX) && !NAMES.contains(&name)
+    name.starts_with(PREFIX) && !is_setting(name)
 }
 
 #[cfg(test)]

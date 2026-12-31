@@ -2,6 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use identity_hub_core::identity::did_web;
 use identity_hub_core::scope::{DEFAULT_SCOPE_PATTERN, ScopeMatcher};
 
 use crate::issuer_config::IssuerConfig;
@@ -188,7 +189,7 @@ pub struct Config {
     /// issuer's private CA), on top of the built-in web roots. Wired to the
     /// setting `IDENTITY_HUB_EXTRA_ROOT_CERTS`.
     pub extra_root_certs: Vec<Vec<u8>>,
-    /// Where the Issuer Admin API listens (`IDENTITY_HUB_ADMIN_BIND`). Loopback by
+    /// Where the admin API listens (`IDENTITY_HUB_ADMIN_BIND`). Loopback by
     /// default: it is an operator surface, never meant to share the public
     /// DCP listener's exposure.
     pub admin_bind: SocketAddr,
@@ -418,6 +419,11 @@ fn registry_did_from_url(base_url: &str) -> String {
 impl Config {
     pub fn scheme(&self) -> &'static str {
         if self.insecure_http { "http" } else { "https" }
+    }
+
+    /// The DID of this service.
+    pub fn own_did(&self) -> String {
+        did_web(&self.did_host, &self.did_path)
     }
 
     /// This service's own externally reachable base URL - the

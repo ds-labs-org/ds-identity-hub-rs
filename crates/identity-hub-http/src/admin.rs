@@ -8,9 +8,10 @@
 //! Everything here changes who gets credentials, so it must never share the
 //! public DCP listener's exposure: `crate::build_admin` returns this router
 //! only when an admin token is configured (deny by default - no token, no
-//! listener at all), and `main.rs` binds it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
+//! listener at all), and `cli.rs` binds it on `IDENTITY_HUB_ADMIN_BIND`, loopback by
 //! default. Every request, including unknown paths, first passes
-//! [`require_admin_token`].
+//! [`require_admin_token`]. The program serves its own commands there too, in
+//! either mode: `crate::commands`.
 //!
 //! ## Errors
 //!
@@ -53,10 +54,28 @@ use crate::state::AppState;
 
 const PREFIX: &str = "/v1alpha/participants/{pc}";
 
-/// Builds the admin router. Callers go through `crate::build_admin`, which
-/// decides whether it exists at all.
-pub(crate) fn router(state: Arc<AppState>) -> Router {
-    let routes = Router::new()
+/// `routes` behind the admin `token`. Callers go through `crate::build_admin` or
+/// `crate::build_hub_admin`, which decide whether there is an admin API at all.
+pub(crate) fn router(routes: Router, token: &str) -> Router {
+    routes
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "no such admin endpoint") })
+        .method_not_allowed_fallback(|| async {
+            error(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "method not allowed on this admin endpoint",
+            )
+        })
+        // Runs before routing: every request, unknown paths included, needs
+        // the token first.
+        .layer(middleware::from_fn_with_state(
+            Arc::<str>::from(token),
+            require_admin_token,
+        ))
+}
+
+/// The routes of the Issuer Admin API, without the token they need: see [`router`].
+pub(crate) fn issuer_routes(state: Arc<AppState>) -> Router {
+    Router::new()
         .route(PREFIX, get(participant))
         .route(
             &format!("{PREFIX}/credentialdefinitions"),
@@ -109,26 +128,12 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
             state.clone(),
             check_participant_context,
         ))
-        .fallback(|| async { error(StatusCode::NOT_FOUND, "no such admin endpoint") })
-        .method_not_allowed_fallback(|| async {
-            error(
-                StatusCode::METHOD_NOT_ALLOWED,
-                "method not allowed on this admin endpoint",
-            )
-        });
-    routes
-        // Runs before routing: every request, unknown paths included, needs
-        // the token first.
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_admin_token,
-        ))
         .with_state(state)
 }
 
 // ---- plumbing ----
 
-fn error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error": message.into()}))).into_response()
 }
 
@@ -150,7 +155,7 @@ impl IntoResponse for IssuerError {
 
 /// Parses a JSON body into `T`; any syntax error, wrong type or missing
 /// required field is a `400` with serde's own message.
-fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, IssuerError> {
+pub(crate) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, IssuerError> {
     serde_json::from_slice(body)
         .map_err(|e| IssuerError::Invalid(format!("invalid request body: {e}")))
 }
@@ -176,19 +181,14 @@ fn run_query(body: &[u8], items: Vec<Value>) -> Response {
 }
 
 async fn require_admin_token(
-    State(state): State<Arc<AppState>>,
+    State(expected): State<Arc<str>>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(expected) = state
-        .config
-        .admin_token
-        .as_deref()
-        .filter(|t| !t.is_empty())
-    else {
+    if expected.is_empty() {
         // Unreachable through `crate::build_admin`, but never fail open.
         return error(StatusCode::UNAUTHORIZED, "admin API is disabled");
-    };
+    }
     let presented = request
         .headers()
         .get(header::AUTHORIZATION)
@@ -215,7 +215,7 @@ fn bearer_token(value: &str) -> Option<&str> {
 
 /// `Path`, with rejections (e.g. an undecodable percent-escape) answered
 /// as the contract's JSON `400 {"error"}` instead of axum's text/plain.
-struct AdminPath<T>(T);
+pub(crate) struct AdminPath<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for AdminPath<T>
 where

@@ -642,6 +642,9 @@ impl Vault for Disk {
     fn records(&self, _: &str) -> Result<Box<dyn RecordStore>, StoreError> {
         Ok(Box::new(self.clone()))
     }
+    fn forget(&self, _: &str) -> Result<bool, StoreError> {
+        unreachable!("nothing is erased here")
+    }
 }
 
 impl RecordStore for Disk {

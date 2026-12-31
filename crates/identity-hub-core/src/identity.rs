@@ -47,6 +47,16 @@ pub struct ServiceIdentity {
     pub did_path: String,
 }
 
+/// `did:web:<host, ':' percent-encoded>:<path, ':' for '/'>`.
+pub fn did_web(host: &str, path: &str) -> String {
+    let mut did = format!("did:web:{}", host.replace(':', "%3A"));
+    for segment in path.split('/').filter(|s| !s.is_empty()) {
+        did.push(':');
+        did.push_str(segment);
+    }
+    did
+}
+
 impl ServiceIdentity {
     /// An identity with a freshly generated key that is never stored, for
     /// tests and throwaway instances. What it signs stops verifying once
@@ -55,21 +65,15 @@ impl ServiceIdentity {
         Self::with_keys(did_host, did_path, &EphemeralKeys).expect("ephemeral keys never fail")
     }
 
-    /// The identity `did:web:<did_host, ':' percent-encoded>:<did_path, ':' for '/'>`,
-    /// signing with the key `keys` holds for that DID.
+    /// The identity [`did_web`] names, signing with the key `keys` holds for that DID.
     pub fn with_keys(
         did_host: &str,
         did_path: impl Into<String>,
         keys: &dyn KeyStore,
     ) -> Result<Self, KeyStoreError> {
         let did_path = did_path.into();
-        let mut own_did = format!("did:web:{}", did_host.replace(':', "%3A"));
-        for segment in did_path.split('/').filter(|s| !s.is_empty()) {
-            own_did.push(':');
-            own_did.push_str(segment);
-        }
         Ok(Self {
-            key_pair: keys.load_or_create(&own_did)?,
+            key_pair: keys.load_or_create(&did_web(did_host, &did_path))?,
             did_path,
         })
     }
