@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD;
 use contreforts_oxdb::model::vocab::xsd;
 use contreforts_oxdb::model::{Literal, NamedNode, Quad, Term};
 use contreforts_oxdb::{Store, VaultKey, VaultPolicy};
-use identity_hub_core::keys::KeyStore;
+use identity_hub_core::keys::{KeyChange, KeyStore};
 use identity_hub_core::records::{Change, RecordStore, Table, Vault};
 use identity_hub_vault_oxdb::OxdbVault;
 use tempfile::TempDir;
@@ -553,4 +553,143 @@ fn after_a_failed_commit_every_change_is_refused_until_a_restart() {
     let records = fixture.open().records(DID).unwrap();
     let expected = pairs(&[("a", "1"), ("b", "2"), ("d", "4")]);
     assert_eq!(loaded(&*records, Table::Holders), expected);
+}
+
+#[test]
+fn a_planned_change_keeps_the_public_part_of_the_key_only() {
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    let first = vault.load_or_create(DID).unwrap();
+    let other = vault.load_or_create(OTHER).unwrap();
+    assert!(vault.retired(DID, 100).unwrap().is_empty());
+
+    let id = vault.change_key(DID, KeyChange::Planned).unwrap();
+    assert_eq!(id, Some(format!("{DID}#dsp-key-2")));
+    drop(vault);
+
+    let vault = fixture.open();
+    let second = vault.load_or_create(DID).unwrap();
+    assert_eq!(second.own_key_id, format!("{DID}#dsp-key-2"));
+    assert_ne!(second.signing_key_bytes, first.signing_key_bytes);
+    let retired = vault.retired(DID, 200).unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].key_id, first.own_key_id);
+    assert_eq!(retired[0].public_key_xy, first.public_key_xy);
+    // The first start with the new key is when the old one stopped, for good.
+    assert_eq!(retired[0].stopped_at, 200);
+    assert_eq!(vault.retired(DID, 300).unwrap()[0].stopped_at, 200);
+    // Nobody else's.
+    assert_eq!(
+        vault.load_or_create(OTHER).unwrap().signing_key_bytes,
+        other.signing_key_bytes
+    );
+    assert!(vault.retired(OTHER, 200).unwrap().is_empty());
+    drop(vault);
+
+    // The private key is nowhere, even for who has the key of the vault.
+    let store = Store::open_with_vault(
+        fixture.vault(),
+        &VaultKey::new([7; 32]),
+        &VaultPolicy::everything(),
+    )
+    .unwrap();
+    let secret = STANDARD.encode(first.signing_key_bytes);
+    let quads = store.quads_for_pattern(None, None, None, None);
+    let mut objects = quads.map(|q| q.unwrap().object.to_string());
+    assert!(!objects.any(|o| o.contains(&secret)));
+}
+
+#[test]
+fn several_planned_changes_keep_each_key_and_never_use_an_id_again() {
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    vault.load_or_create(DID).unwrap();
+    vault.change_key(DID, KeyChange::Planned).unwrap();
+    let id = vault.change_key(DID, KeyChange::Planned).unwrap();
+    assert_eq!(id, Some(format!("{DID}#dsp-key-3")));
+    let retired = vault.retired(DID, 1).unwrap();
+    let ids: Vec<_> = retired.iter().map(|k| k.key_id.as_str()).collect();
+    assert_eq!(ids, [format!("{DID}#dsp-key"), format!("{DID}#dsp-key-2")]);
+
+    // After a theft, only the new key counts.
+    let id = vault.change_key(DID, KeyChange::Compromised).unwrap();
+    assert_eq!(id, Some(format!("{DID}#dsp-key-4")));
+    assert!(vault.retired(DID, 1).unwrap().is_empty());
+    assert_eq!(
+        vault.load_or_create(DID).unwrap().own_key_id,
+        format!("{DID}#dsp-key-4")
+    );
+}
+
+#[test]
+fn a_change_makes_no_identity_and_keeps_the_records() {
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    assert_eq!(vault.change_key(DID, KeyChange::Planned).unwrap(), None);
+    let put = Change::Put {
+        table: Table::Holders,
+        id: "a".to_string(),
+        record: b"kept".to_vec(),
+    };
+    vault.load_or_create(DID).unwrap();
+    vault.records(DID).unwrap().commit(&[put]).unwrap();
+    vault.change_key(DID, KeyChange::Compromised).unwrap();
+    let records = vault.records(DID).unwrap().load(Table::Holders).unwrap();
+    assert_eq!(records, [("a".to_string(), b"kept".to_vec())]);
+    // And all of it goes with the DID.
+    vault.change_key(DID, KeyChange::Planned).unwrap();
+    assert!(vault.forget(DID).unwrap());
+    assert!(vault.retired(DID, 1).unwrap().is_empty());
+}
+
+/// The first key is 32 bytes, all that an earlier version knows: it would publish any other under the
+/// name of the first. It refuses to start with "unknown record format" instead.
+#[test]
+fn an_earlier_version_refuses_a_key_that_is_not_the_first() {
+    let fixture = Fixture::new();
+    let read = || {
+        let node = |iri: &str| NamedNode::new(iri).unwrap();
+        let store = raw(&fixture);
+        let (did, key) = (node(DID), node("urn:identity-hub:key:p256"));
+        let graph = (&did).into();
+        let mut quads =
+            store.quads_for_pattern(Some((&did).into()), Some((&key).into()), None, Some(graph));
+        let Term::Literal(key) = quads.next().unwrap().unwrap().object else {
+            panic!("not a literal")
+        };
+        assert!(quads.next().is_none());
+        STANDARD.decode(key.value()).unwrap()
+    };
+    let first = fixture.open().load_or_create(DID).unwrap();
+    assert_eq!(read(), first.signing_key_bytes);
+    fixture.open().change_key(DID, KeyChange::Planned).unwrap();
+    assert_ne!(read().len(), 32);
+}
+
+/// The change is there, but the files can't be written again without what it replaced: with a disk that is
+/// almost full, there is room in the log only.
+#[cfg(unix)]
+#[test]
+fn what_is_done_is_not_said_to_have_failed() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let vault = fixture.open();
+    let first = vault.load_or_create(DID).unwrap();
+    vault.load_or_create(OTHER).unwrap();
+    let mode = |mode| {
+        fs::set_permissions(fixture.vault(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    let changed = vault.change_key(DID, KeyChange::Compromised);
+    let forgotten = vault.forget(OTHER);
+    mode(0o700);
+    assert_eq!(changed, Ok(Some(format!("{DID}#dsp-key-2"))));
+    assert_eq!(forgotten, Ok(true));
+    drop(vault);
+
+    let vault = fixture.open();
+    let second = vault.load_or_create(DID).unwrap();
+    assert_eq!(second.own_key_id, format!("{DID}#dsp-key-2"));
+    assert_ne!(second.signing_key_bytes, first.signing_key_bytes);
+    assert_eq!(vault.forget(OTHER), Ok(false));
 }

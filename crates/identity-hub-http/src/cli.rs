@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::Router;
-use identity_hub_core::keys::EphemeralKeys;
+use identity_hub_core::keys::{EphemeralKeys, KeyChange};
 use identity_hub_core::records::Vault;
 use tracing_subscriber::filter::{FilterFn, filter_fn};
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -41,7 +41,10 @@ const IDENTITIES: &str = "";
 const USAGE: &str = "usage: PROGRAM                 start
        PROGRAM config import   keep the settings given as variables
        PROGRAM config show     print the settings, without the secrets
-       PROGRAM --versionIDENTITIES
+       PROGRAM --version
+       PROGRAM identity change-key DID [--compromised]
+                                    give the DID a new key. What the old one signed stays
+                                    valid until it expires, unless the key was compromisedIDENTITIES
 
 Each command has an endpoint of the admin API too: see README.md, \"Admin API\".
 
@@ -64,6 +67,19 @@ fn variables() -> anyhow::Result<BTreeMap<String, String>> {
         }
     }
     Ok(variables)
+}
+
+/// The vault, for a command that changes it. `endpoint` does the same while the hub runs.
+fn stopped_vault(files: Option<VaultFiles>, endpoint: &str) -> anyhow::Result<Box<dyn Vault>> {
+    let files = files.ok_or_else(settings::no_vault)?;
+    // To open it would make one.
+    let path = files.path.display();
+    anyhow::ensure!(files.path.exists(), "there is no vault at {path}");
+    open_vault(&files).map_err(|e| {
+        anyhow::anyhow!(
+            "{e}. While the hub runs only its admin API can: POST /v1alpha/vault/{endpoint}"
+        )
+    })
 }
 
 #[cfg(feature = "vault-oxdb")]
@@ -167,18 +183,26 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         #[cfg(feature = "multi-did")]
         ["identity", "purge", did] => {
             settings::purge(variable, did, |files| {
-                let files = files.ok_or_else(settings::no_vault)?;
-                // To open it would make one.
-                let path = files.path.display();
-                anyhow::ensure!(files.path.exists(), "there is no vault at {path}");
-                let vault = open_vault(&files).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e}. While the hub runs only its admin API can: POST /v1alpha/vault/purge"
-                    )
-                })?;
-                settings::forget(vault.as_ref(), did)
+                settings::forget(stopped_vault(files, "purge")?.as_ref(), did)
             })?;
             println!("purged: {did}. Its key and its credentials are gone for good");
+            return Ok(());
+        }
+        ["identity", "change-key", did] | ["identity", "change-key", did, "--compromised"] => {
+            let (change, then) = match args.len() {
+                3 => (
+                    KeyChange::Planned,
+                    "What the old key signed stays valid until it expires",
+                ),
+                _ => (
+                    KeyChange::Compromised,
+                    "Nothing that the old keys signed is valid any more: issue the credentials again",
+                ),
+            };
+            let key = settings::change_key(variable, did, |files| {
+                settings::new_key(stopped_vault(files, "change-key")?.as_ref(), did, change)
+            })?;
+            println!("new key: {key}. {then}");
             return Ok(());
         }
         _ => anyhow::bail!("{usage}"),
@@ -217,13 +241,8 @@ pub async fn run(program: Program) -> anyhow::Result<()> {
         .filter(|(name, _)| settings::is_place(name));
     let commands = Commands {
         place: place.map(|(k, v)| (k.clone(), v.clone())).collect(),
-        #[cfg(feature = "multi-did")]
         vault: vault.clone(),
-        #[cfg(feature = "multi-did")]
-        hosted: states
-            .iter()
-            .map(|s| s.identity.own_did().to_string())
-            .collect(),
+        hosted: states.clone(),
         one_at_a_time: Default::default(),
     };
     let admin = match build_hub_admin(&states, commands) {

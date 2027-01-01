@@ -90,6 +90,20 @@ impl Hub {
         );
     }
 
+    /// To be done before it starts.
+    #[cfg(feature = "vault-oxdb")]
+    fn keep_a_vault(&self) {
+        let at = |name: &str| self.place.0.path().join(name);
+        common::program::write_key(&at("vault.key"));
+        self.place.import(&[
+            ("IDENTITY_HUB_VAULT_PATH", at("vault").to_str().unwrap()),
+            (
+                "IDENTITY_HUB_VAULT_KEY_FILE",
+                at("vault.key").to_str().unwrap(),
+            ),
+        ]);
+    }
+
     #[cfg(feature = "multi-did")]
     fn did(&self, name: &str) -> String {
         format!("did:web:{}:id:{name}", self.bind.replace(':', "%3A"))
@@ -219,6 +233,7 @@ async fn the_commands_need_the_admin_token() {
         (Method::PATCH, "/identities/x"),
         (Method::DELETE, "/identities/x"),
         (Method::POST, "/vault/purge"),
+        (Method::POST, "/vault/change-key"),
     ] {
         let url = format!("http://{}/v1alpha{path}", hub.admin);
         let ask = || http.request(method.clone(), &url).json(&json!({}));
@@ -340,12 +355,7 @@ mod purge {
     /// With a vault, and the identities `issuer` and `matrix`.
     async fn hub() -> Hub {
         let hub = Hub::new(&[]).await;
-        common::program::write_key(&hub.place.0.path().join("vault.key"));
-        let at = |name: &str| hub.place.0.path().join(name).to_str().unwrap().to_string();
-        hub.place.import(&[
-            ("IDENTITY_HUB_VAULT_PATH", &at("vault")),
-            ("IDENTITY_HUB_VAULT_KEY_FILE", &at("vault.key")),
-        ]);
+        hub.keep_a_vault();
         hub.set("issuer", "issuer-service");
         hub.set("matrix", "credential-service");
         hub
@@ -472,5 +482,183 @@ mod purge {
         let after = all_kept(&hub, [&issuer, &matrix]);
         assert_eq!(after[0], before[0]);
         assert_ne!(after[1].0, before[1].0);
+    }
+}
+
+#[tokio::test]
+async fn without_a_vault_there_is_no_key_to_change() {
+    let mut hub = Hub::new(&SINGLE).await;
+    let did = format!(
+        "did:web:{}:credential-service",
+        hub.bind.replace(':', "%3A")
+    );
+    let refused = hub.place.run(&["identity", "change-key", &did], &[]);
+    assert!(!refused.status.success());
+    let said = text(&refused.stderr);
+    assert!(said.contains("no vault"), "{said}");
+    hub.start("/credential-service").await;
+    let body = json!({"did": did, "compromised": true});
+    let path = "/vault/change-key";
+    let said = hub
+        .refused(StatusCode::NOT_FOUND, Method::POST, path, body)
+        .await;
+    assert!(said.contains("no vault"), "{said}");
+}
+
+/// `identity change-key`, both ways to ask: for one identity among others, and for a hub that has one only,
+/// in any build.
+#[cfg(feature = "vault-oxdb")]
+mod change_key {
+    use super::*;
+
+    struct Identity {
+        did: String,
+        /// Where its DID document is.
+        path: &'static str,
+        /// Where its token service is.
+        sts: &'static str,
+        client: &'static str,
+        secret: String,
+    }
+
+    impl Identity {
+        /// The ids of the keys in its DID document, which may all do the same.
+        async fn keys(&self, hub: &Hub) -> Vec<String> {
+            let url = format!("http://{}{}/did.json", hub.bind, self.path);
+            let document: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+            assert_eq!(document["id"], self.did);
+            let keys = document["verificationMethod"].as_array().unwrap().iter();
+            let ids: Vec<_> = keys
+                .map(|k| k["id"].as_str().unwrap().to_string())
+                .collect();
+            for use_of in ["authentication", "assertionMethod", "capabilityInvocation"] {
+                assert_eq!(document[use_of], json!(ids), "{use_of}");
+            }
+            ids
+        }
+
+        /// The id of the key that signs for it.
+        async fn signer(&self, hub: &Hub) -> String {
+            let form = [
+                ("grant_type", "client_credentials"),
+                ("client_id", self.client),
+                ("client_secret", &self.secret),
+                ("audience", "did:web:x"),
+            ];
+            let url = format!("http://{}{}/sts/token", hub.bind, self.sts);
+            let http = reqwest::Client::new();
+            let answer = http.post(url).form(&form).send().await.unwrap();
+            let answer: Value = answer.json().await.unwrap();
+            let token = answer["access_token"].as_str().expect("a token");
+            let (_, header, _) = dcp_core::decode_jws_unverified(token).unwrap();
+            header["kid"].as_str().unwrap().to_string()
+        }
+
+        async fn changes_its_key(&self, mut hub: Hub) {
+            let did = &self.did;
+            let [first, second, third] = ["", "-2", "-3"].map(|n| format!("{did}#dsp-key{n}"));
+            let path = "/vault/change-key";
+            hub.start(self.path).await;
+            assert_eq!(self.keys(&hub).await, std::slice::from_ref(&first));
+
+            for body in [
+                json!({}),
+                json!({"did": did}),
+                json!({"did": did, "compromised": "no"}),
+                json!({"did": "matrix", "compromised": false}),
+            ] {
+                hub.refused(StatusCode::BAD_REQUEST, Method::POST, path, body)
+                    .await;
+            }
+            let other = format!("{did}:other");
+            let unknown = json!({"did": other, "compromised": false});
+            hub.refused(StatusCode::NOT_FOUND, Method::POST, path, unknown)
+                .await;
+
+            let body = json!({"did": did, "compromised": false});
+            let (status, answer) = hub.ask(Method::POST, path, body).await;
+            assert_eq!(
+                (status, &answer),
+                (StatusCode::OK, &json!({"keyId": second}))
+            );
+            // It signs from the next start, but whoever reads the document until then knows it already: EDC
+            // keeps one for 5 minutes, and would refuse what an unknown key signed.
+            assert_eq!(self.keys(&hub).await, [first.clone(), second.clone()]);
+            assert_eq!(self.signer(&hub).await, first);
+            hub.start(self.path).await;
+            assert_eq!(self.keys(&hub).await, [second.clone(), first]);
+            assert_eq!(self.signer(&hub).await, second);
+
+            // The vault is the hub's while it runs.
+            let args = ["identity", "change-key", did, "--compromised"];
+            let output = hub.place.run(&args, &[]);
+            let said = text(&output.stderr);
+            assert!(
+                !output.status.success() && said.contains("admin API"),
+                "{said}"
+            );
+            hub.stop();
+            let said = hub.run(&args, &[]);
+            assert!(said.contains(&third), "{said}");
+            hub.start(self.path).await;
+            assert_eq!(self.keys(&hub).await, std::slice::from_ref(&third));
+
+            // Changed twice before the start, only the last one will sign.
+            for compromised in [false, true] {
+                let body = json!({"did": did, "compromised": compromised});
+                let (status, answer) = hub.ask(Method::POST, path, body).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                let next = answer["keyId"].as_str().unwrap().to_string();
+                assert_eq!(self.keys(&hub).await, [third.clone(), next]);
+            }
+
+            hub.stop();
+            let output = hub.place.run(&["identity", "change-key", &other], &[]);
+            assert!(!output.status.success());
+            assert!(text(&output.stderr).contains("nothing"));
+        }
+    }
+
+    #[cfg(feature = "multi-did")]
+    #[tokio::test]
+    async fn of_an_identity_among_others() {
+        let hub = Hub::new(&[]).await;
+        hub.keep_a_vault();
+        hub.set("issuer", "issuer-service");
+        hub.set("matrix", "credential-service");
+        let matrix = Identity {
+            did: hub.did("matrix"),
+            path: "/id/matrix",
+            sts: "/dcp/matrix",
+            client: "matrix",
+            secret: format!("matrix-{SECRET}"),
+        };
+        matrix.changes_its_key(hub).await;
+    }
+
+    #[tokio::test]
+    async fn of_a_hub_with_one_identity() {
+        for (mode, path) in [
+            ("credential-service", "/credential-service"),
+            ("issuer-service", "/issuer-service"),
+        ] {
+            let settings = [
+                ("IDENTITY_HUB_MODE", mode),
+                ("IDENTITY_HUB_STS_CLIENT_ID", "client"),
+                ("IDENTITY_HUB_STS_CLIENT_SECRET", SECRET),
+            ];
+            let hub = Hub::new(&settings).await;
+            hub.keep_a_vault();
+            let help = hub.run(&["--help"], &[]);
+            assert!(help.contains("identity change-key DID"), "{help}");
+            let only = Identity {
+                did: format!("did:web:{}:{mode}", hub.bind.replace(':', "%3A")),
+                path,
+                sts: "",
+                client: "client",
+                secret: SECRET.to_string(),
+            };
+            only.changes_its_key(hub).await;
+        }
     }
 }

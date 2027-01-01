@@ -7,10 +7,15 @@
 //! | `identity set NAME` | `PATCH /v1alpha/identities/{name}` |
 //! | `identity remove NAME` | `DELETE /v1alpha/identities/{name}` |
 //! | `identity purge DID` | `POST /v1alpha/vault/purge` |
+//! | `identity change-key DID` | `POST /v1alpha/vault/change-key` |
 //!
-//! They do what the commands do, with `crate::settings`, and like them for the next start. The store of
+//! `identity set`, `remove` and `purge` need the feature `multi-did`, here too.
+//!
+//! They do what the commands do, with `crate::settings`, and like them for the next start. Only a new key
+//! is published before, for those who keep the DID document for a while. The store of
 //! the settings is opened for each request only, so the command line can have it in between. The vault is
-//! the hub's while it runs: only this API can erase from it then, and only what the hub does not host.
+//! the hub's while it runs: only this API can change a key in it then, or erase what the hub does not
+//! host.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,44 +24,49 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-#[cfg(feature = "multi-did")]
+use identity_hub_core::identity::ServiceIdentity;
+use identity_hub_core::keys::KeyChange;
 use identity_hub_core::records::Vault;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::AppState;
 use crate::admin::{error, parse_body};
 use crate::settings::{self, Refused};
 
 pub(crate) struct Commands {
     /// Where the settings are: the variables that say it.
     pub place: BTreeMap<String, String>,
-    #[cfg(feature = "multi-did")]
     pub vault: Option<Arc<dyn Vault>>,
-    /// The DIDs that this process hosts.
-    #[cfg(feature = "multi-did")]
-    pub hosted: Vec<String>,
+    /// The services that this process hosts.
+    pub hosted: Vec<Arc<AppState>>,
     /// The store can only be opened once.
     pub one_at_a_time: Mutex<()>,
 }
 
 pub(crate) fn routes(commands: Commands) -> Router {
-    let routes = Router::new().route("/v1alpha/settings", get(show).patch(import));
+    let routes = Router::new()
+        .route("/v1alpha/settings", get(show).patch(import))
+        .route("/v1alpha/vault/change-key", post(change_key));
     #[cfg(feature = "multi-did")]
     let routes = routes
         .route(
             "/v1alpha/identities/{name}",
             axum::routing::patch(identities::set).delete(identities::remove),
         )
-        .route(
-            "/v1alpha/vault/purge",
-            axum::routing::post(identities::purge),
-        );
+        .route("/v1alpha/vault/purge", post(identities::purge));
     routes.with_state(Arc::new(commands))
 }
 
 impl Commands {
+    /// The identity `did`, if this process hosts it.
+    fn hosted(&self, did: &str) -> Option<&ServiceIdentity> {
+        let mut identities = self.hosted.iter().map(|state| &state.identity);
+        identities.find(|identity| identity.own_did() == did)
+    }
+
     /// The variables that a command would have, with `given`.
     fn env(&self, given: BTreeMap<String, String>) -> impl Fn(&str) -> Option<String> {
         let mut variables = given;
@@ -164,6 +174,45 @@ async fn import(
     Ok(Json(json!({"kept": kept, "removed": removed})))
 }
 
+#[derive(serde::Deserialize)]
+struct ChangeKey {
+    did: String,
+    /// Has to be said: the two do very different things.
+    compromised: bool,
+}
+
+async fn change_key(
+    State(commands): State<Arc<Commands>>,
+    given: Bytes,
+) -> Result<Json<Value>, Failed> {
+    let ChangeKey { did, compromised } = body(&given)?;
+    let change = match compromised {
+        true => KeyChange::Compromised,
+        false => KeyChange::Planned,
+    };
+    let key_id = commands
+        .run(move |commands| {
+            settings::change_key(commands.env(BTreeMap::new()), &did, |_| {
+                let vault = commands.vault.as_ref();
+                let vault = vault.ok_or_else(settings::no_vault)?;
+                let changed = settings::new_key(vault.as_ref(), &did, change)?;
+                if let (Some(_), Some(identity)) = (&changed, commands.hosted(&did)) {
+                    match vault.load_or_create(&did) {
+                        Ok(next) => identity.announce(&next),
+                        // The change is done all the same.
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the new key is not published yet")
+                        }
+                    }
+                }
+                Ok(changed)
+            })
+        })
+        .await?;
+    tracing::info!(%key_id, ?change, "a key was changed over the admin API, for the next start");
+    Ok(Json(json!({"keyId": key_id})))
+}
+
 #[cfg(feature = "multi-did")]
 mod identities {
     use identity_hub_identities::Identity;
@@ -222,7 +271,7 @@ mod identities {
         commands
             .run(move |commands| {
                 settings::purge(commands.env(BTreeMap::new()), &did, |_| {
-                    if commands.hosted.contains(&did) {
+                    if commands.hosted(&did).is_some() {
                         let why = format!("the hub hosts {did} until its next start");
                         return Err(Refused::Conflict(why).into());
                     }

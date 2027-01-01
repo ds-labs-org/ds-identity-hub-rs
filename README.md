@@ -135,8 +135,9 @@ separately: together they give the private keys, and without the key file the
 identities are lost.
 
 **Restoring a backup undoes the revocations made since**: revoke those
-credentials again. It also loses the credentials received since. If a change can't
-be saved (a full disk), the hub answers `500` and refuses all changes until it is
+credentials again. It also loses the credentials received since, and **brings back the
+keys replaced since, stolen or not**: change such a key again before the hub is reachable.
+If a change can't be saved (a full disk), the hub answers `500` and refuses all changes until it is
 restarted.
 
 **Upgrading from a version before 2026-12-28:** the hub changed its storage engine, and
@@ -156,6 +157,32 @@ See [`ARCHITECTURE.md`](ARCHITECTURE.md) for exactly what's implemented,
 simplified, or out of scope, and for a real, date-stamped conformance run
 against the official
 [Eclipse Dataspace TCK for DCP](https://github.com/eclipse-dataspacetck/dcp-tck).
+
+### Changing a key
+
+With a vault, `identity-hub identity change-key <DID>` gives a DID a new key, `#dsp-key-2` and so on, for the next
+start. The hub logs its DID when it starts, and it is the `id` of its DID document.
+
+- **Planned**, the default: what the old key signed stays valid. Its public part is in the DID document until the last
+  credential that it signed has expired, and at least a day after that start. Its private part is erased from the vault,
+  but **the backups of the vault still have it**.
+
+  Others may keep the DID document for a while (EDC: 5 minutes by default), and refuse a key that is not in theirs. So
+  change the key over the admin API, while the hub runs: it publishes the new key at once, and signs with the old one
+  until it restarts. **Restart it once they have all read the document again.** Changed on the command line, with the hub
+  stopped, the new key signs as soon as it is published, and what it signs may be refused at first.
+- **`--compromised`**, when somebody else may have the key: at the next start no old key is in the DID document, so
+  **nothing that they signed is valid any more**. Restart at once, as the hub uses the old key until then.
+  - The key of the issuer: issue its credentials again. `POST /credentials/query` finds them by the key that signed them:
+    `{"filterExpression": [{"operandLeft": "keyId", "operator": "=", "operandRight": "<DID>#dsp-key"}]}`. They stay
+    `active` in the answer: that only says that nobody revoked them. A holder that is this hub forgets those that it has
+    when it receives a new one from this issuer. Until then it presents them, and verifiers refuse them.
+  - The key of a holder: its credentials are still valid, as they name the DID and not the key.
+
+A holder with an OID4VCI client id (`IDENTITY_HUB_OID4VCI_CLIENT_ID`, or `oid4vciClientId` for one identity among several)
+authenticates with this key: after either change, give its new public key to the issuers that registered the old one.
+
+After a change, an earlier version of the hub refuses to start with the vault: it only knows the first key of a DID.
 
 ### Several identities in one process
 
@@ -227,10 +254,12 @@ there:
 | `config import` | `PATCH /settings` | `{name: value}`, where `null` removes; `200 {"kept": [name], "removed": [name]}` |
 | `identity set NAME` | `PATCH /identities/{name}` | `{field: value}`, where `null` is the default and `stsClientSecret` the secret; `200` + the identity and its `did` |
 | `identity remove NAME` | `DELETE /identities/{name}` | `200 {"name", "did"}`; `404` |
+| `identity change-key DID` | `POST /vault/change-key` | `{"did": DID, "compromised": true or false}`; `200 {"keyId"}`, and this key is in the DID document at once; `404` if the vault has no key of it |
 | `identity purge DID` | `POST /vault/purge` | `{"did": DID}`; `204`; `404` if the vault has nothing of it; `409` while an identity has it, or the hub hosts it |
 
 The names are those of "Settings", and the fields those of "Several identities in one
-process", whose endpoints need the `multi-did` feature. As with the commands, **the
+process". `identity set`, `remove` and `purge` need its feature, `multi-did`; "Changing a
+key" is for any hub that has a vault. As with the commands, **the
 changes apply at the next start**, and what could not start is refused (`400`) and changes
 nothing. Two differences:
 
@@ -316,6 +345,7 @@ most significant bit first, and is served in the shape of each data model:
 Bits are given at random. A record is made before its credential is sent; its
 `deliveryConfirmed` is `false` while the hub doesn't know that the holder has
 it: after a timeout, or any answer but a 2xx. It can be revoked like any other.
+Its `keyId` is the key that signed it.
 Over OID4VCI `deliveryConfirmed` is always `true`, since the credential is the
 answer to the holder's own request. A credential that could not be sent leaves
 no record. Records are deleted 7 days after their credential expires

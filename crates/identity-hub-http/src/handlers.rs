@@ -39,7 +39,7 @@ use crate::persistence::Changes;
 use crate::registry_trust::{check_issuer, registry_configured};
 use crate::state::AppState;
 use crate::validation::{
-    CLOCK_SKEW_SECS, ValidationError, check_credential_claims, check_known_holder_pid,
+    CLOCK_SKEW_SECS, ValidationError, check_credential_claims, check_known_holder_pid, is_disowned,
     validate_offer_credentials, validate_status, verify_credential_proofs,
 };
 
@@ -502,7 +502,7 @@ async fn storage_write(
     if let Err(err) = check_known_holder_pid(&message.holder_pid, &state.config.known_holder_pids) {
         return validation_error_response(err);
     }
-    if let Err(err) = verify_credential_proofs(
+    let issuers = match verify_credential_proofs(
         &state.http,
         &message.credentials,
         state.config.insecure_http,
@@ -510,8 +510,9 @@ async fn storage_write(
     )
     .await
     {
-        return validation_error_response(err);
-    }
+        Ok(issuers) => issuers,
+        Err(err) => return validation_error_response(err),
+    };
     // With a registry, each credential's own issuer must be trusted for its
     // type too, not only the caller delivering it: the registry says who
     // may issue what. Without one, `check_credential_claims` holds each
@@ -543,7 +544,8 @@ async fn storage_write(
         rejection_reason: message.rejection_reason,
         credentials: message.credentials,
     };
-    if let Err(err) = state.store.store(batch) {
+    let is_dead = |held: &CredentialContainer| is_disowned(held, &issuers);
+    if let Err(err) = state.store.store_and_forget(batch, is_dead) {
         tracing::error!(error = %err, "a credential received could not be saved");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
@@ -1077,6 +1079,7 @@ async fn try_deliver_issued_credential(
                 format: definition.format,
                 issued_at: minted.issued_at,
                 expires_at: minted.expires_at,
+                key_id: state.identity.own_key_id().to_string(),
                 status: CredentialRecordStatus::Active,
                 status_list_index: index,
                 delivery_confirmed: false,

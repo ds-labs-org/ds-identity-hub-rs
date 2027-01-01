@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use identity_hub_core::identity::ServiceIdentity;
-use identity_hub_core::keys::{EphemeralKeys, KeyStoreError};
+use identity_hub_core::identity::{ReplacedKey, ServiceIdentity};
+use identity_hub_core::keys::{EphemeralKeys, KeyStoreError, key_id};
 use identity_hub_core::records::{StoreError, Table, Vault};
 use identity_hub_core::scope::ScopeMatcher;
 use identity_hub_core::store::CredentialStore;
@@ -368,7 +368,7 @@ impl AppState {
     /// State with the identities, and the issuer's state or the credentials
     /// received, that `vault` holds. Fails rather than start without a part of it.
     pub fn with_vault(config: Config, vault: &dyn Vault) -> Result<Self, VaultError> {
-        let identity = ServiceIdentity::with_keys(&config.did_host, &config.did_path, vault)?;
+        let mut identity = ServiceIdentity::with_keys(&config.did_host, &config.did_path, vault)?;
         let saved = vault.records(identity.own_did())?;
         let (records, store) = match config.mode {
             Mode::IssuerService => (Records::new(saved), CredentialStore::new()),
@@ -430,8 +430,16 @@ impl AppState {
         let now = dcp_core::now_secs();
         let definitions = DefinitionCatalog::load(&config.issuer, now, &records)?;
         let holders = HolderRegistry::load(&records)?;
-        let issued = IssuedCredentials::load(&records)?;
+        let issued = IssuedCredentials::load(&records, &key_id(identity.own_did(), 1))?;
         let requests = RequestTable::load(MAX_TRACKED_REQUESTS, &issued, now, &records)?;
+        // Only this process signs from now on, so the last credential of a replaced key is known.
+        let retired = vault.retired(identity.own_did(), now)?.into_iter();
+        identity.replaced = retired
+            .map(|key| ReplacedKey {
+                signed_until: issued.signed_until(&key.key_id),
+                key,
+            })
+            .collect();
 
         Ok(Self {
             config,

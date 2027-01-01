@@ -101,11 +101,13 @@ fn ends_at(container: &CredentialContainer) -> Option<u64> {
 
 /// The ids of what to delete from `saved` for it to hold `capacity` batches:
 /// first those that can't be presented any more, then the oldest.
-fn excess(saved: &[Saved], capacity: usize) -> Vec<String> {
+fn excess<'a>(saved: impl IntoIterator<Item = &'a Saved>, capacity: usize) -> Vec<String> {
     let now = now_secs();
-    let (useful, useless): (Vec<_>, Vec<_>) = saved.iter().partition(|s| s.can_be_presented(now));
+    let (useful, useless): (Vec<_>, Vec<_>) =
+        saved.into_iter().partition(|s| s.can_be_presented(now));
+    let count = useful.len() + useless.len();
     let all = useless.into_iter().chain(useful);
-    all.take(saved.len().saturating_sub(capacity))
+    all.take(count.saturating_sub(capacity))
         .map(|s| s.id.clone())
         .collect()
 }
@@ -145,7 +147,7 @@ impl CredentialStore {
             batches.push(batch);
         }
         // More than the graph holds, if an earlier version held more.
-        let excess = excess(&saved, MAX_CREDENTIAL_BATCHES);
+        let excess = excess(saved.iter(), MAX_CREDENTIAL_BATCHES);
         if !excess.is_empty() {
             store
                 .records
@@ -194,20 +196,57 @@ impl CredentialStore {
     /// whether it is on disk (see [`RecordStore::commit`]). When [`MAX_CREDENTIAL_BATCHES`] are
     /// there, one is deleted for it (see [`excess`]).
     pub fn store(&self, batch: StoredCredentialBatch) -> Result<(), StoreError> {
-        let id = Uuid::new_v4().to_string();
-        let mut changes = vec![Change::Put {
+        self.replace(self.lock_saved(), Vec::new(), vec![batch])
+    }
+
+    /// [`Self::store`], and forgets the credentials that `is_dead`: all or nothing.
+    pub fn store_and_forget(
+        &self,
+        batch: StoredCredentialBatch,
+        is_dead: impl Fn(&CredentialContainer) -> bool,
+    ) -> Result<(), StoreError> {
+        let saved = self.lock_saved();
+        let (mut gone, mut new) = (Vec::new(), Vec::new());
+        for (id, mut held) in self.held() {
+            let count = held.credentials.len();
+            held.credentials.retain(|c| !is_dead(c));
+            if held.credentials.len() < count {
+                gone.push(id);
+                // What came with it from another issuer.
+                if !held.credentials.is_empty() {
+                    new.push(held);
+                }
+            }
+        }
+        new.push(batch);
+        self.replace(saved, gone, new)
+    }
+
+    /// Deletes `gone` and keeps `new`.
+    fn replace(
+        &self,
+        mut saved: MutexGuard<'_, Vec<Saved>>,
+        mut gone: Vec<String>,
+        new: Vec<StoredCredentialBatch>,
+    ) -> Result<(), StoreError> {
+        let left = saved.iter().filter(|s| !gone.contains(&s.id));
+        let excess = excess(left, MAX_CREDENTIAL_BATCHES.saturating_sub(new.len()));
+        gone.extend(excess);
+        let new = new.into_iter().map(|b| (Uuid::new_v4().to_string(), b));
+        let new: Vec<_> = new.collect();
+        let puts = new.iter().map(|(id, batch)| Change::Put {
             table: Table::Received,
             id: id.clone(),
-            record: serde_json::to_vec(&batch).expect("a batch always serializes"),
-        }];
-        let mut saved = self.lock_saved();
-        let excess = excess(&saved, MAX_CREDENTIAL_BATCHES - 1);
-        changes.extend(deletions(&excess));
+            record: serde_json::to_vec(batch).expect("a batch always serializes"),
+        });
+        let changes: Vec<_> = puts.chain(deletions(&gone)).collect();
         self.records.commit(&changes)?;
         // First, so that the graph never has to choose which to evict.
-        self.forget(&mut saved, &excess);
-        saved.push(Saved::new(id.clone(), &batch));
-        self.add(&id, batch);
+        self.forget(&mut saved, &gone);
+        for (id, batch) in new {
+            saved.push(Saved::new(id.clone(), &batch));
+            self.add(&id, batch);
+        }
         Ok(())
     }
 
@@ -225,22 +264,23 @@ impl CredentialStore {
     }
 
     pub fn all(&self) -> Vec<StoredCredentialBatch> {
-        self.graph
-            .batches()
-            .expect("credential batch query")
-            .into_iter()
-            .map(|batch| StoredCredentialBatch {
+        self.held().map(|(_, batch)| batch).collect()
+    }
+
+    /// The batches with their ids.
+    fn held(&self) -> impl Iterator<Item = (String, StoredCredentialBatch)> {
+        let batches = self.graph.batches().expect("credential batch query");
+        batches.into_iter().map(|batch| {
+            let credentials = batch.credentials.into_iter().map(from_graph_entry);
+            let held = StoredCredentialBatch {
                 issuer_pid: batch.issuer_pid,
                 holder_pid: batch.holder_pid,
                 status: batch.status,
                 rejection_reason: batch.rejection_reason,
-                credentials: batch
-                    .credentials
-                    .into_iter()
-                    .map(from_graph_entry)
-                    .collect(),
-            })
-            .collect()
+                credentials: credentials.collect(),
+            };
+            (batch.id, held)
+        })
     }
 
     /// All `ISSUED`-status credential containers whose `credentialType`

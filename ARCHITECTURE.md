@@ -1276,8 +1276,39 @@ Decisions:
   process (OpenBao Transit, an HSM) would need a signing interface instead
   of `load_or_create`; it is not implemented.
 
-Not covered: key rotation (one key per DID, `#dsp-key`), and several DIDs per
-hub (the vault is ready for it, the HTTP surface isn't).
+### Changing a key
+
+**2026-12-31.** `Vault::change_key` replaces the key of a DID, and the service signs with the new one from its next
+start. The ids are `#dsp-key`, `#dsp-key-2` and so on. None is used twice, except after a backup of the vault is
+restored, or `identity purge`: the vault no longer knows then which were. Unlike the other `identity` commands, this
+one doesn't need `multi-did`: a hub with one identity can have its key stolen too.
+
+- **The end of an old key is computed, not chosen.** Each issued credential is recorded with the id of the key that
+  signed it. At startup the hub takes the last expiry for each old key: nobody has to know a date, and a
+  credential issued between the change and the restart counts too. Records of earlier versions have no id: they are the
+  first key's.
+- **An old key proves less and less.** For an hour after the restart it is also in `authentication` and
+  `capabilityInvocation`, for the tokens on their way. Then it is in `assertionMethod` only, for the
+  credentials and, for a day, the lists of revocations.
+- **Only its public part is kept**, so an old key can't be stolen later, except from a backup of the vault.
+- **After a theft, all the old keys go**, not only the last one: a thief who had one may have had the others.
+- **A change needs a restart**, like the settings. The hub reads its keys once.
+- **The new key is published before it signs**, if the hub runs: `ServiceIdentity::announce` puts it in the DID document
+  until the restart. EDC 1.0.0 keeps a document for 5 minutes (`edc.did.resolver.cache.expiry`), and doesn't read it
+  again for a key that it doesn't know. The hub doesn't wait by itself: only the operator knows who reads the document.
+- **A wallet forgets what a withdrawn key signed**, when it receives a new credential of the same issuer: it has just
+  read its DID document (`validation::is_disowned`). EDC refuses a presentation if it refuses one of its credentials, so
+  the dead ones would make the new ones useless. Nothing looks for them before: that would be a request to each issuer
+  at each presentation.
+- **Erased, then compacted.** The change is done once it is committed. If the files can't be written again without the
+  old key, on a full disk, the hub says so in its logs and tries again within a day: an error would mean that nothing was
+  done. The same goes for `identity purge`.
+- **An earlier version refuses the vault** after a change. A key that is not the first is kept with its number in front,
+  40 bytes in place of 32: an unknown format, where a separate number would be ignored, and the new key published under
+  the name of the first.
+
+What the TCK and EDC see is the usual `kid` of a DID document. The specification describes the
+planned change only, non-normatively (`credential.issuance.protocol.md`, "Key Rotation and Revocation").
 
 ## Persistent issuer state
 
@@ -1330,7 +1361,8 @@ Decisions:
 
 Limits:
 
-- **Restoring a backup undoes the revocations made since**, and frees the
+- **Restoring a backup undoes the revocations made since**, brings back the
+  keys replaced since, stolen or not, and frees the
   indexes given since. The vault can't detect it. Take a backup after each
   revocation, or revoke again after restoring.
 - **A clock far ahead deletes records too early**, by more than the retention
@@ -1704,9 +1736,7 @@ Simplified or not implemented:
 - **A holder-driven response to a Credential Offer.** `POST /offers`
   acknowledges an offer; nothing follows up with a `CredentialRequestMessage`
   in response.
-- **Key rotation**, described non-normatively by the spec
-  (`credential.issuance.protocol.md`, "Key Rotation and Revocation").
-  Credential revocation is implemented (see "Issuer Admin API").
+- **Changing a key without a restart**, or on a date set in advance (see "Changing a key").
 - **Presentation Exchange `presentationDefinition` support** — genuinely
   rejected with `501 Not Implemented` rather than silently accepted or
   faked (see "What's implemented").
@@ -2015,7 +2045,7 @@ ds-identity-hub-rs/
                             declares them)
         main.rs             `identity-hub`: cli.rs and nothing else.
         cli.rs              start, `config import|show`,
-                            `identity set|remove|purge`;
+                            `identity set|remove|change-key|purge`;
                             also runs the one-off Contreforts round-trip
                             proof at startup (Credential Service mode).
       tests/

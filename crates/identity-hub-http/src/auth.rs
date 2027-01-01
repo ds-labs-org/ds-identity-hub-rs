@@ -247,8 +247,9 @@ pub fn check_trusted_issuer(
 ///   Presentation API recognizes as able to grant reads of its own store,
 ///   see `handlers::granted_credential_types`'s call site for why), so no
 ///   other party's token is ever looked at further;
-/// - its `kid` is `authority`'s own key and its signature verifies against
-///   that key, which this process holds: no DID document is fetched
+/// - its `kid` is `authority`'s own key, or one replaced so recently that its
+///   tokens may still be used, and its signature verifies against that key,
+///   which this process holds: no DID document is fetched
 ///   (2026-10-16 audit, E5);
 /// - its `aud` is `authority` too: it is meant for this service;
 /// - it has not expired;
@@ -287,12 +288,11 @@ pub fn verify_nested_access_token(
             nested_iss.to_string(),
         ));
     }
-    if kid != authority.own_key_id() {
-        return Err(AuthError::InvalidNestedToken(format!(
+    let issuer_key = authority.verifying_key(kid, now_secs()).ok_or_else(|| {
+        AuthError::InvalidNestedToken(format!(
             "nested token kid '{kid}' is not the key of '{nested_iss}'"
-        )));
-    }
-    let issuer_key = *authority.key_pair.signing_key().verifying_key();
+        ))
+    })?;
     verify_jws_signature(nested_token, &issuer_key).map_err(AuthError::InvalidNestedToken)?;
 
     let exp = payload.get("exp").and_then(Value::as_u64).unwrap_or(0);
