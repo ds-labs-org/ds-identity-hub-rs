@@ -16,7 +16,7 @@ description = "Benchmark-only helper for ds-identity-hub-rs/bench: plays the DCP
 
 [dependencies]
 identity-hub-core = { path = "../../crates/identity-hub-core" }
-ds-dcp-core-rs = { git = "https://github.com/ds-labs-org/ds-dcp-core-rs", rev = "78ef8d0e25f496a6674fd916939c690af4735023" }
+ds-dcp-core-rs = { git = "https://github.com/ds-labs-org/ds-dcp-core-rs", rev = "5a6cf326408ce5696dcbf75088bd23a774bce168" }
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 serde = { version = "1", features = ["derive"] }

@@ -73,4 +73,4 @@ futures = "0.3"
 tempfile = "3"
 regex = { workspace = true }
 p256 = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"

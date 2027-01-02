@@ -234,6 +234,12 @@ see `ds-dcp-core-rs`'s own commit for the three new tests. `#[serde(default)]`
 on the new field keeps it backward compatible with any DID document that
 omits it (DID Core treats the array as optional).
 
+**2027-01-02:** `ds-dcp-core-rs` was bumped to `5a6cf32`, and
+`trusted-issuers-core` to the commit that uses it, for `p256` 0.14: 0.13 uses
+`crypto-bigint` 0.5, whose operations on secret numbers do not always take the
+same time (RUSTSEC-2026-0387). The keys already stored and the signatures are
+the same as before.
+
 ## Provenance: Contreforts
 
 **2026-09-20:** the Storage API's credential store and the Credential

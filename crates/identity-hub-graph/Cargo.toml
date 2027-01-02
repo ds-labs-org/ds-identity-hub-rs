@@ -16,8 +16,8 @@ uuid = { workspace = true }
 # digest-0.11-compatible `sha2` instance around for the SPARQL
 # `HASH()` support (`spareval`, via `md-5`/`sha1` 0.11.x, needs `sha2`'s
 # `Sha384`/`Sha512` to implement the same `digest::Digest` trait version),
-# separate from the digest-0.10-compatible `sha2` instance
-# `ds-dcp-core-rs`'s own `p256` dependency pins - without this, Cargo
+# separate from the digest-0.10-compatible `sha2` instance that
+# `testcontainers` brings into the tests - without this, Cargo
 # unifies onto the older `sha2` and `spareval` fails to compile. See
 # ../../ARCHITECTURE.md, "Provenance: Contreforts" for the full account.
 sha2 = "0.11"

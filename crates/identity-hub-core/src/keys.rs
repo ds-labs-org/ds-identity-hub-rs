@@ -72,7 +72,7 @@ pub fn key_pair_from_secret(
 ) -> Result<DcpKeyPair, KeyStoreError> {
     let signing_key = SigningKey::from_bytes(secret.into())
         .map_err(|_| KeyStoreError(format!("the stored key of {did} is not a P-256 key")))?;
-    let point = VerifyingKey::from(&signing_key).to_encoded_point(false);
+    let point = VerifyingKey::from(&signing_key).to_sec1_point(false);
     let x = point.x().expect("uncompressed point has x");
     let y = point.y().expect("uncompressed point has y");
     Ok(DcpKeyPair {
