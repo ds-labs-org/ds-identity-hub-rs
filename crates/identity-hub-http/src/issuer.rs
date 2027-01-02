@@ -44,7 +44,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use identity_hub_core::credential::CredentialFormat;
 use identity_hub_core::records::{StoreError, Table};
-use rand::Rng;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -731,7 +731,7 @@ impl StatusList {
     /// [`STATUS_LIST_BITS`] are taken (the issuer then refuses to issue).
     pub fn allocate(&mut self) -> Option<usize> {
         let free = STATUS_LIST_BITS - self.taken_count;
-        let mut nth = (free > 0).then(|| rand::thread_rng().gen_range(0..free))?;
+        let mut nth = (free > 0).then(|| rand::rng().random_range(0..free))?;
         for (i, word) in self.taken.iter().enumerate() {
             let free_here = word.count_zeros() as usize;
             if nth < free_here {

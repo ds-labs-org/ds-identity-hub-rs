@@ -22,7 +22,7 @@
 use std::sync::{Arc, Mutex, PoisonError};
 
 use dcp_core::{DcpKeyPair, now_secs};
-use p256::EncodedPoint;
+use p256::Sec1Point;
 use p256::ecdsa::VerifyingKey;
 use serde_json::{Value, json};
 
@@ -145,8 +145,8 @@ impl ServiceIdentity {
         }
         let mut replaced = self.replaced.iter().filter(|k| k.may_have_tokens(now));
         let (x, y) = &replaced.find(|k| k.key.key_id == key_id)?.key.public_key_xy;
-        let point = EncodedPoint::from_affine_coordinates(x.into(), y.into(), false);
-        VerifyingKey::from_encoded_point(&point).ok()
+        let point = Sec1Point::from_affine_coordinates(x.into(), y.into(), false);
+        VerifyingKey::from_sec1_point(&point).ok()
     }
 
     /// Builds this identity's DID document, including the
